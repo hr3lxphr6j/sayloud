@@ -156,6 +156,80 @@ fn chinese_words_within_one_han_run_are_separate_spans() {
 }
 
 #[test]
+fn an_erhua_word_covers_both_of_its_characters() {
+    let Some(phonemizer) = common::chinese_phonemizer() else {
+        panic!("run scripts/setup/setup-jieba-dict.sh first");
+    };
+    // 玩儿 is two characters and one syllable — the 儿 becomes a coda on the 玩
+    // (`wanr2`). Its span must still cover both characters, and the word after it
+    // must start after the 儿: while the syllable count was used as a character
+    // offset, 玩儿 covered only 玩 and 吧 covered 儿.
+    let sentence = "一起去玩儿吧。";
+    let result = phonemizer
+        .phonemize_with(sentence, &chinese_options())
+        .expect("phonemizes");
+    let spans = result.spans.expect("four words, all traceable");
+
+    check(sentence, &result.phonemes, &spans);
+    assert_eq!(spans.len(), 4, "{spans:?}");
+    // 一起 | 去 | 玩儿 | 吧. The full stop is character 6 and in no span.
+    assert_eq!(
+        (spans[0].char_start, spans[0].char_end),
+        (0, 2),
+        "{spans:?}"
+    );
+    assert_eq!(
+        (spans[1].char_start, spans[1].char_end),
+        (2, 3),
+        "{spans:?}"
+    );
+    assert_eq!(
+        (spans[2].char_start, spans[2].char_end),
+        (3, 5),
+        "{spans:?}: the erhua word must cover 玩 and 儿"
+    );
+    assert_eq!(
+        (spans[3].char_start, spans[3].char_end),
+        (5, 6),
+        "{spans:?}: the word after the erhua word starts after the 儿"
+    );
+}
+
+#[test]
+fn two_erhua_words_do_not_shift_the_words_after_them() {
+    let Some(phonemizer) = common::chinese_phonemizer() else {
+        panic!("run scripts/setup/setup-jieba-dict.sh first");
+    };
+    // 玩儿 and 一会儿 both lose a syllable to the coda, so the error accumulated
+    // one character per erhua word: with two of them, 吧 was reported over 会.
+    let sentence = "玩儿一会儿吧。";
+    let result = phonemizer
+        .phonemize_with(sentence, &chinese_options())
+        .expect("phonemizes");
+    let spans = result.spans.expect("three words, all traceable");
+
+    check(sentence, &result.phonemes, &spans);
+    assert_eq!(spans.len(), 3, "{spans:?}");
+    // 玩儿 | 一会儿 | 吧 — two characters and one syllable, then three characters
+    // and two syllables, then one and one.
+    assert_eq!(
+        (spans[0].char_start, spans[0].char_end),
+        (0, 2),
+        "{spans:?}"
+    );
+    assert_eq!(
+        (spans[1].char_start, spans[1].char_end),
+        (2, 5),
+        "{spans:?}: 一会儿 covers 一, 会 and 儿"
+    );
+    assert_eq!(
+        (spans[2].char_start, spans[2].char_end),
+        (5, 6),
+        "{spans:?}: the shift does not accumulate"
+    );
+}
+
+#[test]
 fn a_chinese_sentence_the_engine_rewrote_keeps_the_words_it_left_alone() {
     let Some(phonemizer) = common::chinese_phonemizer() else {
         panic!("run scripts/setup/setup-jieba-dict.sh first");

@@ -31,6 +31,7 @@ import {
 import { LocalProvider } from '~/lib/providers/local';
 import { createProviders } from '~/lib/providers/registry';
 import type { Provider, ProviderId } from '~/lib/providers/types';
+import { isOwnNonTabSender, isOwnSender, onAsyncMessage } from '~/lib/runtime';
 import { TimelinePlayer } from '~/lib/timeline-player';
 
 /** Report an event to the service worker, which is the only consumer. */
@@ -117,26 +118,39 @@ void pullCachePolicy(browser.runtime, policy).catch((error: unknown) => {
   console.warn('[SayLoud] cannot apply the saved cache settings', error);
 });
 
-browser.runtime.onMessage.addListener((message: unknown) => {
+browser.runtime.onMessage.addListener((message: unknown, sender) => {
   // Both of these come from the extension rather than from the executor's
-  // state machine, so they are answered before the command filter — which
-  // would reject them as unknown types.
+  // state machine, so they are handled before the command filter — which would
+  // reject them as unknown types. Neither asks for a reply.
+  //
+  // The senders are the service worker (a changed policy) and the settings
+  // panel (a cleared cache) — both extension contexts, neither of them a page
+  // SayLoud injected itself into. A content script must not be able to shrink
+  // this document's cache budget, so the id is checked before anything else.
+  if (!isOwnSender(sender)) return;
+
   if (isCachePolicyMessage(message)) {
     void policy.apply(message.cache).catch((error: unknown) => {
       console.warn('[SayLoud] cannot apply the cache settings', error);
     });
-    return undefined;
+    return;
   }
 
   if (isCacheCleared(message)) {
     void policy.onCleared().catch((error: unknown) => {
       console.warn('[SayLoud] cannot drop the cleared audio cache', error);
     });
-    return undefined;
   }
-
-  // The runtime is not a trusted channel: anything in the extension can post to
-  // it, so a message that is not a command is ignored rather than acted on.
-  if (!isOffscreenCommand(message)) return undefined;
-  return worker.handleCommand(message);
 });
+
+// The runtime is not a trusted channel: anything in the extension can post to
+// it, so a message that is not a command is ignored rather than acted on. A
+// command is answered through `sendResponse`, because the reply — a synthesized
+// sentence's duration — only exists once the promise settles, and Chrome before
+// 144 does not take that promise from a listener.
+//
+// Every command is sent by the service worker through `OffscreenManager`, which
+// is not in a tab. A content script is, so requiring the absence of a `tab` —
+// together with this extension's id — is what stops a page from synthesising
+// audio with a provider configuration of its own choosing.
+onAsyncMessage(isOffscreenCommand, (command) => worker.handleCommand(command), isOwnNonTabSender);

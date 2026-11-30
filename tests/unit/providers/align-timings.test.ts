@@ -449,6 +449,33 @@ describe('alignTimings', () => {
       expect(cursor).toBe(text.length);
     });
 
+    it('keeps the clock aligned when the provider reports a surrogate pair as one character', () => {
+      // One entry per code point, as a provider that iterates code points gives
+      // it: the emoji is two UTF-16 units, so an index into `chars` is not an
+      // offset into the text from that point on.
+      const text = '😀ab cd';
+      const timings = alignTimings(text, { kind: 'chars', chars: perChar(text) }, 700);
+
+      expect(timings).toEqual([
+        { charStart: 2, charEnd: 4, startMs: 100, endMs: 300 },
+        { charStart: 5, charEnd: 7, startMs: 400, endMs: 600 },
+      ]);
+    });
+
+    it('keeps the clock aligned across an astral CJK character', () => {
+      // U+20000, the first character outside the BMP: the same two-unit problem
+      // as the emoji above, from a character a real sentence can contain. It is
+      // word-like to the segmenter, so it is a word of its own — with its own
+      // clock, which the first span here checks.
+      const text = '𠀀ab';
+      const timings = alignTimings(text, { kind: 'chars', chars: perChar(text) }, 400);
+
+      expect(timings).toEqual([
+        { charStart: 0, charEnd: 2, startMs: 0, endMs: 100 },
+        { charStart: 2, charEnd: 4, startMs: 100, endMs: 300 },
+      ]);
+    });
+
     it('rejects no chars or only non-word chars', () => {
       expect(alignTimings('hi', { kind: 'chars', chars: [] }, 100)).toBe(undefined);
       expect(alignTimings('  ', { kind: 'chars', chars: perChar('  ') }, 100)).toBe(undefined);

@@ -153,3 +153,16 @@ export function parseInterceptedUrl(hash: string): string | null {
     return null;
   }
 }
+
+/*
+ * What this function does not check.
+ *
+ * `parseInterceptedUrl` is a scheme filter, nothing more. The fragment is
+ * attacker-controlled — any page may frame `pdf-viewer.html#url=…`, and
+ * `PDF_URL_PATTERN` filters URLs rather than fetches — so a URL that passes
+ * here is still untrusted input. Everything that needs the response is checked
+ * by the viewer, in `entrypoints/pdf-viewer/load-bytes.ts`: the Content-Type,
+ * the bounded body size, and the `%PDF-` magic bytes; the viewer also refuses
+ * to follow a redirect at all from inside a frame. Do not treat a non-null
+ * return value as a verdict on the document.
+ */

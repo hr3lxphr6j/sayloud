@@ -834,15 +834,24 @@ pub fn phonemize_zh(
                 // The phonemes come out one string per word, and that is where
                 // the spans live: word `i`'s phonemes start where the pieces
                 // before it end, plus the space that joins them, and its input
-                // range is the `lengths` characters of the run it came from.
-                let (pieces, lengths) = if tone_rules.are_on() {
+                // range is its `char_lengths` characters of the run.
+                //
+                // The two counts come from the plan and are deliberately *not*
+                // the same vector: a word erhua shortened (`玩儿`) has two
+                // characters and one syllable, so grouping the phonemes by
+                // characters would swallow the next word's syllable and placing
+                // the input range by syllables would drop the 儿 and shift every
+                // word after it left.
+                let (pieces, char_lengths) = if tone_rules.are_on() {
                     let words = segmenter.tagged_words(&run_text)?;
                     let readings = chinese.complete_readings(&run_text)?;
                     let plan = tone_sandhi::plan(&run_text, &words, &readings, segmenter);
-                    let lengths = plan.word_lengths;
-                    let pieces =
-                        chinese.syllables_to_ipa_word_pieces(&plan.syllables, &lengths, &run_text)?;
-                    (pieces, lengths)
+                    let pieces = chinese.syllables_to_ipa_word_pieces(
+                        &plan.syllables,
+                        &plan.word_syllable_lengths,
+                        &run_text,
+                    )?;
+                    (pieces, plan.word_char_lengths)
                 } else {
                     let lengths = segmenter.word_lengths(&run_text)?;
                     let pieces = chinese.han_to_ipa_word_pieces(&run_text, &lengths)?;
@@ -852,7 +861,7 @@ pub fn phonemize_zh(
                 let mut words = Vec::new();
                 let mut char_at = 0usize;
                 let mut phoneme_at = 0usize;
-                for (piece, length) in pieces.iter().zip(&lengths) {
+                for (piece, length) in pieces.iter().zip(&char_lengths) {
                     let piece_len = piece.chars().count();
                     if piece_len > 0 {
                         let input = spelled.char_range(start + char_at, start + char_at + length);

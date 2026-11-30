@@ -4,8 +4,10 @@ import {
   canonicalModelUrl,
   canonicalVoiceUrl,
   customBase,
+  customRevision,
   HUGGINGFACE_HOST,
   isCanonicalModelUrl,
+  isMirrorUrl,
   isModelSource,
   isOurs,
   isVoiceUrl,
@@ -20,6 +22,22 @@ import {
 const REPO = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 const FILE = 'onnx/model_quantized.onnx';
 const CANONICAL = `https://model-cache.sayloud.invalid/${REPO}/resolve/main/${FILE}`;
+
+describe('isMirrorUrl', () => {
+  it('accepts an absolute http(s) base', () => {
+    expect(isMirrorUrl('https://mirror.test/models')).toBe(true);
+    expect(isMirrorUrl('http://localhost:8080')).toBe(true);
+  });
+
+  it('refuses credentials, a query or a fragment', () => {
+    // The mirror URL is a base `/repo/resolve/rev/file` is appended to, and
+    // credentials would go out with every download.
+    expect(isMirrorUrl('https://user:pass@mirror.test')).toBe(false);
+    expect(isMirrorUrl('https://user@mirror.test')).toBe(false);
+    expect(isMirrorUrl('https://mirror.test/m?token=1')).toBe(false);
+    expect(isMirrorUrl('https://mirror.test/m#top')).toBe(false);
+  });
+});
 
 describe('canonical URLs', () => {
   it('builds a model URL on a host that can never resolve', () => {
@@ -39,6 +57,20 @@ describe('canonical URLs', () => {
     expect(voiceUrlPrefix(REPO)).toBe(
       'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/'
     );
+  });
+
+  it('refuses a voice file path that would leave the voices directory', () => {
+    // The voice id the path is built from arrives from storage and from other
+    // extension contexts, so `..` must not be able to read a file beside it.
+    for (const path of [
+      'voices/../../model.onnx',
+      'voices/../af_heart.bin',
+      'voices\\..\\af_heart.bin',
+      '/etc/passwd',
+      'voices//af_heart.bin',
+    ]) {
+      expect(() => canonicalVoiceUrl(REPO, path)).toThrow(/unsafe voice file path/);
+    }
   });
 
   it('names the two buckets the way their owners do', () => {
@@ -85,6 +117,25 @@ describe('resolveUrl', () => {
   it('refuses to build a custom URL with no mirror', () => {
     expect(() => resolveUrl(CANONICAL, { host: 'custom' })).toThrow(/needs a URL/);
     expect(() => customBase({ host: 'custom', customHostUrl: '   ' })).toThrow(/needs a URL/);
+  });
+
+  it('refuses a revision that would leave its path segment', () => {
+    // The revision is spliced into the mirror URL as one segment.
+    for (const revision of ['../x', 'a/b', 'a\\b', '..', '.']) {
+      expect(() =>
+        resolveUrl(CANONICAL, {
+          host: 'custom',
+          customHostUrl: 'https://mirror.test/m',
+          revision,
+        })
+      ).toThrow(/unsafe download revision/);
+    }
+  });
+
+  it('defaults a blank revision to `main`', () => {
+    const source = { host: 'custom', customHostUrl: 'https://mirror.test/m' } as const;
+    expect(customRevision(source)).toBe('main');
+    expect(customRevision({ ...source, revision: '   ' })).toBe('main');
   });
 
   it('rewrites the voice URL to ModelScope, keeping the file path', () => {
@@ -197,7 +248,7 @@ describe('isModelSource', () => {
     expect(isModelSource({ host: 'custom', customHostUrl: 7 })).toBe(false);
   });
 
-  it('accepts a revision only when it is a string or absent', () => {
+  it('accepts a revision only when it is a safe branch name', () => {
     expect(
       isModelSource({ host: 'custom', customHostUrl: 'https://mirror.test', revision: 'dev' })
     ).toBe(true);
@@ -207,6 +258,13 @@ describe('isModelSource', () => {
     expect(
       isModelSource({ host: 'custom', customHostUrl: 'https://mirror.test', revision: 1 })
     ).toBe(false);
+
+    // A separator or a `..` would change which file the mirror URL names.
+    for (const revision of ['../main', 'a/b', 'a\\b', '..', '.']) {
+      expect(
+        isModelSource({ host: 'custom', customHostUrl: 'https://mirror.test', revision })
+      ).toBe(false);
+    }
   });
 
   it('refuses an unknown host or a value that is not an object', () => {

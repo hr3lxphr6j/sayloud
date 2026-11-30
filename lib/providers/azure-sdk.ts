@@ -50,6 +50,36 @@ const OUTPUT_FORMATS: Record<AzureOutputFormat, SpeechSynthesisOutputFormat> = {
 /** The SDK measures audio positions in 100-nanosecond ticks. */
 const TICKS_PER_MS = 10_000;
 
+/** What a redacted secret is replaced with. */
+const REDACTED = '***';
+
+/**
+ * Strip the subscription key out of a string the SDK produced.
+ *
+ * `azure.ts` promises that no key reaches an error message, and the SDK's
+ * `errorDetails` is the one place that could break the promise: it is the raw
+ * response text, and a failed WebSocket handshake echoes the request URL, which
+ * carries the key in `Ocp-Apim-Subscription-Key`. Both that parameter and an
+ * `Authorization` header are scrubbed whether or not their value is the key we
+ * were configured with — the string is not ours to reason about.
+ *
+ * Exported for the test that pins the substitution; nothing else should need it.
+ */
+export function redactSubscriptionKey(message: string, subscriptionKey: string): string {
+  let redacted = message;
+
+  if (subscriptionKey !== '') {
+    redacted = redacted.split(subscriptionKey).join(REDACTED);
+    // A query string in an error message is often already percent-encoded.
+    const encoded = encodeURIComponent(subscriptionKey);
+    if (encoded !== subscriptionKey) redacted = redacted.split(encoded).join(REDACTED);
+  }
+
+  return redacted
+    .replace(/(ocp-apim-subscription-key\s*=\s*)[^&\s"'<>]+/gi, `$1${REDACTED}`)
+    .replace(/(authorization\s*[:=]\s*)(?:bearer\s+)?[^,\s"'}]+/gi, `$1${REDACTED}`);
+}
+
 /**
  * Swallows the SDK's audio output in place of a speaker.
  *
@@ -91,7 +121,12 @@ export function createAzureSpeechSdk(): AzureSpeechSdk {
       );
 
       const audioConfig = AudioConfig.fromStreamOutput(new DiscardingSink());
-      return new SdkSynthesizer(new SpeechSynthesizer(speechConfig, audioConfig));
+      return new SdkSynthesizer(
+        new SpeechSynthesizer(speechConfig, audioConfig),
+        // Kept so the one string the SDK hands back verbatim can be scrubbed of
+        // it: see `redactSubscriptionKey`.
+        options.subscriptionKey
+      );
     },
   };
 }
@@ -99,7 +134,10 @@ export function createAzureSpeechSdk(): AzureSpeechSdk {
 class SdkSynthesizer implements AzureSynthesizer {
   private closed = false;
 
-  constructor(private readonly synthesizer: SpeechSynthesizer) {}
+  constructor(
+    private readonly synthesizer: SpeechSynthesizer,
+    private readonly subscriptionKey: string
+  ) {}
 
   speak(
     text: string,
@@ -161,24 +199,30 @@ class SdkSynthesizer implements AzureSynthesizer {
             reject(
               mapCancellationError(
                 details.ErrorCode,
-                details.errorDetails || `Azure synthesis ended with reason ${result.reason}`
+                redactSubscriptionKey(
+                  details.errorDetails || `Azure synthesis ended with reason ${result.reason}`,
+                  this.subscriptionKey
+                )
               )
             )
           );
         },
         (error) => {
-          settle(() => reject(mapCancellationError(undefined, error)));
+          settle(() =>
+            reject(
+              mapCancellationError(undefined, redactSubscriptionKey(error, this.subscriptionKey))
+            )
+          );
         }
       );
     });
   }
 
   async listVoices(locale: string | undefined, signal: AbortSignal): Promise<Voice[]> {
-    const result = await this.synthesizer.getVoicesAsync(locale);
-
-    // getVoicesAsync takes no signal; honour a cancellation that landed while
-    // it was in flight rather than returning a list the caller no longer wants.
-    if (signal.aborted) throw abortError();
+    // `getVoicesAsync` takes no signal and the SDK offers no cancellation for
+    // it, so the request itself cannot be stopped — but the caller must not be
+    // held until it answers either.
+    const result = await raceAbort(this.synthesizer.getVoicesAsync(locale), signal);
 
     const voices: Voice[] = [];
     for (const info of result.voices ?? []) {
@@ -204,6 +248,35 @@ class SdkSynthesizer implements AzureSynthesizer {
 
 function ticksToMs(ticks: number): number {
   return typeof ticks === 'number' && Number.isFinite(ticks) ? ticks / TICKS_PER_MS : 0;
+}
+
+/**
+ * Settle with `work`, or reject as soon as `signal` aborts — whichever is first.
+ *
+ * The work promise keeps its handlers attached after the abort, so a rejection
+ * that arrives once nobody is listening does not become an unhandled one.
+ */
+function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortError());
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      signal.removeEventListener('abort', onAbort);
+      reject(abortError());
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+  });
 }
 
 function genderOf(gender: SynthesisVoiceGender): Voice['gender'] {

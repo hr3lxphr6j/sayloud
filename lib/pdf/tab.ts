@@ -13,6 +13,7 @@
  * extension treat its own page as a readable document.
  */
 
+import { browser } from 'wxt/browser';
 import { PDF_VIEWER_PATH } from './dnr';
 
 /** How long staged bytes wait for the viewer before they are dropped. */
@@ -48,9 +49,27 @@ export function isPdfTab(tab: { url?: string; title?: string }): boolean {
   return isPdfUrl(isBuiltInViewer(url) ? documentInViewer(url) : url);
 }
 
-/** Whether the tab is already SayLoud's own PDF viewer. */
-export function isOwnViewerUrl(url: string): boolean {
-  return url.startsWith('chrome-extension://') && url.includes(PDF_VIEWER_PATH);
+/**
+ * Whether the tab is already SayLoud's own PDF viewer.
+ *
+ * The comparison is against this extension's own page, not against the file
+ * name: `chrome-extension://<another-id>/pdf-viewer.html` is a different
+ * extension's viewer, and treating it as ours would skip the PDF it is showing
+ * as if the reader were already mounted. `runtime.getURL` is the only place the
+ * extension's own id exists, so the page is named that way; `viewerUrl` is a
+ * parameter so a test can name it without a browser.
+ *
+ * Only the two suffixes a page of ours can legitimately carry are allowed: the
+ * staged bytes' id in the fragment, and a query. That keeps a longer path
+ * (`/pdf-viewer.html.bak`) from passing for the page itself.
+ */
+export function isOwnViewerUrl(
+  url: string,
+  viewerUrl: string = browser.runtime.getURL(PDF_VIEWER_PATH)
+): boolean {
+  if (!url.startsWith(viewerUrl)) return false;
+  const suffix = url.slice(viewerUrl.length);
+  return suffix === '' || suffix.startsWith('#') || suffix.startsWith('?');
 }
 
 /** Stage bytes for the viewer and return the id that claims them. */

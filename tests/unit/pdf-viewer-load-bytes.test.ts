@@ -3,6 +3,11 @@ import {
   DEFAULT_DOCUMENT_NAME,
   documentNameFromUrl,
   fromBase64,
+  hasPdfMagic,
+  isPdfContentType,
+  MAX_PDF_SIZE_BYTES,
+  PDF_MAGIC_BYTES,
+  pdfBytesFromResponse,
   toArrayBuffer,
 } from '~/entrypoints/pdf-viewer/load-bytes';
 
@@ -76,5 +81,128 @@ describe('documentNameFromUrl', () => {
   it('falls back when the url cannot be read at all', () => {
     expect(documentNameFromUrl('not a url')).toBe(DEFAULT_DOCUMENT_NAME);
     expect(documentNameFromUrl('https://example.com/%E4%B8.pdf')).toBe(DEFAULT_DOCUMENT_NAME);
+  });
+});
+
+describe('isPdfContentType', () => {
+  it('accepts the two types a pdf download is served as', () => {
+    expect(isPdfContentType('application/pdf')).toBe(true);
+    expect(isPdfContentType('application/octet-stream')).toBe(true);
+  });
+
+  it('ignores case and parameters', () => {
+    expect(isPdfContentType('Application/PDF')).toBe(true);
+    expect(isPdfContentType('application/pdf; charset=binary')).toBe(true);
+  });
+
+  it('does not reject a response that declares no type', () => {
+    expect(isPdfContentType(null)).toBe(true);
+    expect(isPdfContentType('')).toBe(true);
+  });
+
+  it('rejects the pages a redirect actually lands on', () => {
+    expect(isPdfContentType('text/html')).toBe(false);
+    expect(isPdfContentType('application/json')).toBe(false);
+    expect(isPdfContentType('application/zip')).toBe(false);
+  });
+});
+
+describe('hasPdfMagic', () => {
+  it('accepts the header every pdf starts with', () => {
+    expect(hasPdfMagic(new TextEncoder().encode('%PDF-1.7'))).toBe(true);
+  });
+
+  it('rejects a document that only looks like a pdf', () => {
+    expect(hasPdfMagic(new TextEncoder().encode('%PDX-1.7'))).toBe(false);
+    expect(hasPdfMagic(new TextEncoder().encode('<!doctype html>'))).toBe(false);
+  });
+
+  it('rejects a body shorter than the header', () => {
+    expect(hasPdfMagic(new TextEncoder().encode('%PDF'))).toBe(false);
+    expect(hasPdfMagic(new Uint8Array(PDF_MAGIC_BYTES.length - 1))).toBe(false);
+    expect(hasPdfMagic(new Uint8Array())).toBe(false);
+  });
+});
+
+describe('pdfBytesFromResponse', () => {
+  const pdf = new TextEncoder().encode('%PDF-1.7\nbody');
+
+  function response(body: BodyInit | null, headers: Record<string, string>): Response {
+    return new Response(body, { headers });
+  }
+
+  it('returns the bytes of a pdf', async () => {
+    const bytes = await pdfBytesFromResponse(response(pdf, { 'content-type': 'application/pdf' }));
+    expect(bytesOf(bytes)).toEqual(Array.from(pdf));
+  });
+
+  it('accepts an octet-stream and the missing header a server may send', async () => {
+    expect(
+      bytesOf(
+        await pdfBytesFromResponse(response(pdf, { 'content-type': 'application/octet-stream' }))
+      )
+    ).toEqual(Array.from(pdf));
+    expect(bytesOf(await pdfBytesFromResponse(response(pdf, {})))).toEqual(Array.from(pdf));
+  });
+
+  it('refuses an html page served in place of the document', async () => {
+    const html = '<!doctype html><title>login</title>';
+    expect(await pdfBytesFromResponse(response(html, { 'content-type': 'text/html' }))).toBeNull();
+  });
+
+  it('refuses a body without the pdf header, whatever its type claims', async () => {
+    expect(
+      await pdfBytesFromResponse(response('not a pdf', { 'content-type': 'application/pdf' }))
+    ).toBeNull();
+  });
+
+  it('refuses a declared length beyond the limit without reading it', async () => {
+    expect(
+      await pdfBytesFromResponse(
+        response(pdf, {
+          'content-type': 'application/pdf',
+          'content-length': String(MAX_PDF_SIZE_BYTES + 1),
+        })
+      )
+    ).toBeNull();
+  });
+
+  it('stops at the limit when the declared length understates the body', async () => {
+    const body = new TextEncoder().encode('%PDF-understated');
+    expect(
+      await pdfBytesFromResponse(
+        response(body, {
+          'content-type': 'application/pdf',
+          'content-length': '5',
+        }),
+        body.byteLength - 1
+      )
+    ).toBeNull();
+  });
+
+  it('refuses an empty or absent body', async () => {
+    expect(
+      await pdfBytesFromResponse(response('', { 'content-type': 'application/pdf' }))
+    ).toBeNull();
+    expect(
+      await pdfBytesFromResponse(response(null, { 'content-type': 'application/pdf' }))
+    ).toBeNull();
+  });
+
+  it('honours a limit smaller than the document', async () => {
+    expect(
+      await pdfBytesFromResponse(
+        response(pdf, { 'content-type': 'application/pdf' }),
+        pdf.byteLength - 1
+      )
+    ).toBeNull();
+    expect(
+      bytesOf(
+        await pdfBytesFromResponse(
+          response(pdf, { 'content-type': 'application/pdf' }),
+          pdf.byteLength
+        )
+      )
+    ).toEqual(Array.from(pdf));
   });
 });

@@ -221,6 +221,15 @@ describe('isHttpUrl', () => {
     expect(isHttpUrl('/v1/audio')).toBe(false);
     expect(isHttpUrl('')).toBe(false);
   });
+
+  it('rejects credentials, a query and a fragment', () => {
+    // Every `url` field is a base URL that paths are appended to, so a query or
+    // fragment would swallow the path, and credentials would be sent along.
+    expect(isHttpUrl('https://user:pass@example.com/v1')).toBe(false);
+    expect(isHttpUrl('https://user@example.com/v1')).toBe(false);
+    expect(isHttpUrl('https://example.com/v1?key=1')).toBe(false);
+    expect(isHttpUrl('https://example.com/v1#frag')).toBe(false);
+  });
 });
 
 describe('parseHeaderLines', () => {
@@ -530,6 +539,39 @@ describe('parseStoredConfig', () => {
         captionedSpeech: 'yes',
       })
     ).not.toHaveProperty('captionedSpeech');
+  });
+
+  it('drops a stored url that the form would reject', () => {
+    const bad = [
+      'file:///etc/passwd',
+      'not a url',
+      'https://user:pass@evil.test/v1',
+      'https://evil.test/v1?key=1',
+      'https://evil.test/v1#frag',
+    ];
+    for (const baseUrl of bad) {
+      expect(parseStoredConfig({ provider: 'dashscope', apiKey: 'sk-1', baseUrl })).toEqual({
+        provider: 'dashscope',
+        apiKey: 'sk-1',
+      });
+    }
+
+    expect(
+      parseStoredConfig({ provider: 'dashscope', apiKey: 'sk-1', baseUrl: 'https://a.test/v1' })
+    ).toEqual({ provider: 'dashscope', apiKey: 'sk-1', baseUrl: 'https://a.test/v1' });
+  });
+
+  it('rejects a whole config when a required url is unusable', () => {
+    expect(parseStoredConfig({ provider: 'openai-compat', baseUrl: 'file:///models' })).toBeNull();
+  });
+
+  it('drops a header map with a name no header may have', () => {
+    const bad = [{ 'Bad Header': 'x' }, { '': 'x' }, { 'X-Key\nInjected': 'x' }];
+    for (const headers of bad) {
+      expect(
+        parseStoredConfig({ provider: 'openai-compat', baseUrl: 'https://a.test', headers })
+      ).not.toHaveProperty('headers');
+    }
   });
 
   it('keeps a header map only when every value is a string', () => {

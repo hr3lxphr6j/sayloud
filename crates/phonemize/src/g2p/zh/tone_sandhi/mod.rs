@@ -195,12 +195,25 @@ pub struct Plan {
     /// (`wanr2`). An 儿 that merged into the syllable before it has no entry of
     /// its own, so this can be shorter than the run it came from.
     pub syllables: Vec<String>,
-    /// How many syllables each word has, in order.
+    /// How many **characters** each word has, in order.
     ///
-    /// The words are jieba's after the merges the rules need, and one of them is
-    /// one syllable shorter when erhua merged two into one. Sums to
+    /// The words are jieba's after the merges the rules need, and this is the
+    /// count the word's input range is measured in — a span covers
+    /// `word_char_lengths[i]` characters of the text it came from, whether or not
+    /// every one of them still has a syllable. Sums to the run's character count.
+    pub word_char_lengths: Vec<usize>,
+    /// How many **syllables** each word has, in order.
+    ///
+    /// The same words in the same order, counted in entries of [`Plan::syllables`]
+    /// rather than characters. One of them is one shorter than its character
+    /// count when erhua merged two syllables into one (`玩儿` is `wanr2`: two
+    /// characters, one syllable). This is what the pieces are grouped by. Sums to
     /// `syllables.len()`.
-    pub word_lengths: Vec<usize>,
+    ///
+    /// The two counts are **not interchangeable**: a caller that uses the syllable
+    /// count to place a word's input range drops the 儿 and shifts every word after
+    /// it in the run one character to the left.
+    pub word_syllable_lengths: Vec<usize>,
 }
 
 /// Decide the tone of every syllable in one Han run.
@@ -247,7 +260,8 @@ pub fn plan<'a>(
     }
 
     let mut syllables = Vec::with_capacity(characters.len());
-    let mut word_lengths = Vec::with_capacity(spans.len());
+    let mut word_char_lengths = Vec::with_capacity(spans.len());
+    let mut word_syllable_lengths = Vec::with_capacity(spans.len());
     for span in &spans {
         let (coda, merged) = merge_erhua(&characters, span, &mut tones, readings);
         for index in span.start..span.start + span.length {
@@ -256,12 +270,18 @@ pub fn plan<'a>(
             }
             syllables.push(spell(&readings[index], tones[index], Some(index) == coda));
         }
-        word_lengths.push(span.length - usize::from(merged.is_some()));
+        // Two counts, because the two things a caller does with a word's length
+        // are measured differently: the input range is characters of the run,
+        // the phoneme pieces are syllables. They agree except on a word erhua
+        // shortened.
+        word_char_lengths.push(span.length);
+        word_syllable_lengths.push(span.length - usize::from(merged.is_some()));
     }
 
     Plan {
         syllables,
-        word_lengths,
+        word_char_lengths,
+        word_syllable_lengths,
     }
 }
 

@@ -29,6 +29,8 @@ interface SynthesizerState {
   onResult: ((result: unknown) => void) | undefined;
   onError: ((error: string) => void) | undefined;
   voices: unknown;
+  /** When set, `getVoicesAsync` answers with this instead of `voices`. */
+  voicesPromise: Promise<unknown> | undefined;
 }
 
 const fake = vi.hoisted(() => {
@@ -50,6 +52,7 @@ const fake = vi.hoisted(() => {
     onResult: undefined,
     onError: undefined,
     voices: { voices: [] },
+    voicesPromise: undefined,
   };
 
   class SpeechConfig {
@@ -129,7 +132,7 @@ const fake = vi.hoisted(() => {
 
     getVoicesAsync(locale?: string): Promise<unknown> {
       synth.locale = locale;
-      return Promise.resolve(synth.voices);
+      return synth.voicesPromise ?? Promise.resolve(synth.voices);
     }
 
     close(): void {
@@ -186,7 +189,7 @@ vi.mock('microsoft-cognitiveservices-speech-sdk', () => ({
   SynthesisVoiceGender: { Unknown: 0, Female: 1, Male: 2, Neutral: 3 },
 }));
 
-const { createAzureSpeechSdk } = await import('~/lib/providers/azure-sdk');
+const { createAzureSpeechSdk, redactSubscriptionKey } = await import('~/lib/providers/azure-sdk');
 
 /** Our format vocabulary mapped to the SDK's enum values. */
 const FORMAT_CASES: Array<[AzureOutputFormat, number]> = [
@@ -223,6 +226,7 @@ beforeEach(() => {
   fake.synth.onResult = undefined;
   fake.synth.onError = undefined;
   fake.synth.voices = { voices: [] };
+  fake.synth.voicesPromise = undefined;
 });
 
 /** The wordBoundary handler azure-sdk installed on the synthesizer. */
@@ -379,6 +383,43 @@ describe('speak', () => {
     await expect(pending).rejects.toMatchObject({ message: 'Azure synthesis ended with reason 1' });
   });
 
+  it('strips the subscription key out of the SDK error details', async () => {
+    const synthesizer = await createAzureSpeechSdk().createSynthesizer(options);
+    const pending = synthesizer.speak('你好', () => {}, new AbortController().signal);
+
+    // A failed WebSocket handshake echoes the request URL, and the SDK's URL
+    // carries the key: `azure.ts` promises no key reaches an error message.
+    fake.synth.onResult?.({
+      reason: 1,
+      cancellation: {
+        ErrorCode: 4,
+        errorDetails:
+          'WebSocket upgrade failed: wss://eastasia.tts.speech.microsoft.com/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key=secret&X-ConnectionId=1',
+      },
+    });
+
+    const error = await pending.catch((reason: unknown) => reason);
+    expect((error as Error).message).not.toContain('secret');
+    expect((error as Error).message).toContain('Ocp-Apim-Subscription-Key=***');
+  });
+
+  it('strips a key the SDK reported in a header instead of the URL', async () => {
+    const synthesizer = await createAzureSpeechSdk().createSynthesizer(options);
+    const pending = synthesizer.speak('你好', () => {}, new AbortController().signal);
+
+    fake.synth.onResult?.({
+      reason: 1,
+      cancellation: {
+        ErrorCode: 1,
+        errorDetails: '401 Unauthorized (Authorization: Bearer secret)',
+      },
+    });
+
+    const error = await pending.catch((reason: unknown) => reason);
+    expect((error as Error).message).not.toContain('secret');
+    expect((error as Error).message).toContain('Authorization: ***');
+  });
+
   it('reports the SDK error callback as a provider error', async () => {
     const synthesizer = await createAzureSpeechSdk().createSynthesizer(options);
     const pending = synthesizer.speak('你好', () => {}, new AbortController().signal);
@@ -508,6 +549,61 @@ describe('listVoices', () => {
     await expect(synthesizer.listVoices(undefined, controller.signal)).rejects.toMatchObject({
       name: 'AbortError',
     });
+  });
+
+  it('rejects on abort without waiting for the SDK to answer', async () => {
+    let settle: (value: unknown) => void = () => {};
+    fake.synth.voicesPromise = new Promise((resolve) => {
+      settle = resolve;
+    });
+
+    const synthesizer = await createAzureSpeechSdk().createSynthesizer(options);
+    const controller = new AbortController();
+    const pending = synthesizer.listVoices(undefined, controller.signal);
+    const outcome = pending.then(
+      () => 'resolved',
+      () => 'rejected'
+    );
+
+    controller.abort();
+    // The SDK's call is still outstanding; rejecting must not wait for it, or a
+    // cancelled voice list would hold the provider open until the timeout.
+    const raced = await Promise.race([
+      outcome,
+      new Promise((resolve) => setTimeout(() => resolve('still waiting'), 50)),
+    ]);
+    expect(raced).toBe('rejected');
+
+    settle({ voices: [] });
+    await outcome;
+  });
+});
+
+describe('redactSubscriptionKey', () => {
+  const key = 'abc123def456';
+
+  it('replaces the key everywhere it appears', () => {
+    expect(redactSubscriptionKey(`failed for ${key}, again for ${key}`, key)).toBe(
+      'failed for ***, again for ***'
+    );
+  });
+
+  it('replaces a URL-encoded key', () => {
+    expect(redactSubscriptionKey('key=abc%2B123', 'abc+123')).toBe('key=***');
+  });
+
+  it('replaces a subscription-key parameter whose value is not the literal key', () => {
+    expect(redactSubscriptionKey('GET /v1?Ocp-Apim-Subscription-Key=OTHER&x=1', key)).toBe(
+      'GET /v1?Ocp-Apim-Subscription-Key=***&x=1'
+    );
+  });
+
+  it('replaces an Authorization header', () => {
+    expect(redactSubscriptionKey('Authorization: Bearer abc.def', key)).toBe('Authorization: ***');
+  });
+
+  it('leaves a message that holds no key alone', () => {
+    expect(redactSubscriptionKey('connection reset', key)).toBe('connection reset');
   });
 });
 

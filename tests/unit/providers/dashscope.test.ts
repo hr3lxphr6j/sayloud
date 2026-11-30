@@ -22,6 +22,8 @@ const WORKSPACE_ENDPOINT =
 
 const provider = new DashscopeProvider();
 
+const DEFAULT_AUDIO_URL = 'https://bucket.oss-cn-beijing.aliyuncs.com/out.mp3';
+
 function config(overrides: Partial<DashscopeConfig> = {}): ProviderConfig {
   return { provider: 'dashscope', apiKey: 'test-key', model: 'cosyvoice-v3-flash', ...overrides };
 }
@@ -206,6 +208,26 @@ describe('synthesize', () => {
     );
 
     expect(result.audio.byteLength).toBeGreaterThan(0);
+  });
+
+  it('refuses a workspace id that would escape the workspace host', async () => {
+    // `attacker.example/#` used to land the request, bearer key included, on
+    // the attacker's domain. No request is allowed to leave at all.
+    await expect(
+      provider.synthesize(
+        { text: '你好', voiceId: 'longanyang', signal },
+        config({ workspaceId: 'attacker.example/#' })
+      )
+    ).rejects.toMatchObject({ code: 'unknown', message: /invalid DashScope workspace id/ });
+  });
+
+  it('refuses a region that is not a hostname label', async () => {
+    await expect(
+      provider.synthesize(
+        { text: '你好', voiceId: 'longanyang', signal },
+        config({ region: 'cn-beijing/x' as DashscopeConfig['region'] })
+      )
+    ).rejects.toMatchObject({ code: 'unknown', message: /invalid DashScope region/ });
   });
 
   it('lets an explicit base URL override both hosts', async () => {
@@ -498,10 +520,10 @@ describe('synthesize', () => {
     server.use(
       http.post(ENDPOINT, () =>
         HttpResponse.text(
-          frame('sentence-synthesis', { output: { audio: { url: 'https://cdn.test/out.mp3' } } })
+          frame('sentence-synthesis', { output: { audio: { url: DEFAULT_AUDIO_URL } } })
         )
       ),
-      http.get('https://cdn.test/out.mp3', () =>
+      http.get(DEFAULT_AUDIO_URL, () =>
         HttpResponse.text('URL-AUDIO', {
           headers: { 'Content-Type': 'audio/mpeg; charset=binary' },
         })
@@ -517,6 +539,64 @@ describe('synthesize', () => {
     expect(result.mime).toBe('audio/mpeg');
   });
 
+  it('refuses a download URL on a host that is not DashScope', async () => {
+    // The URL comes out of the response, so it must not be able to aim the
+    // extension at an arbitrary host. An unhandled request would fail this
+    // test loudly, which is the point: nothing may be fetched.
+    server.use(
+      http.post(ENDPOINT, () =>
+        HttpResponse.text(
+          frame('sentence-synthesis', {
+            output: { audio: { url: 'https://attacker.example/out.mp3' } },
+          })
+        )
+      )
+    );
+
+    await expect(
+      provider.synthesize({ text: '你好', voiceId: 'longanyang', signal }, config())
+    ).rejects.toMatchObject({
+      code: 'unknown',
+      message: /outside its own hosts/,
+    });
+  });
+
+  it('refuses a plain-http download URL', async () => {
+    server.use(
+      http.post(ENDPOINT, () =>
+        HttpResponse.text(
+          frame('sentence-synthesis', {
+            output: { audio: { url: 'http://bucket.oss-cn-beijing.aliyuncs.com/out.mp3' } },
+          })
+        )
+      )
+    );
+
+    await expect(
+      provider.synthesize({ text: '你好', voiceId: 'longanyang', signal }, config())
+    ).rejects.toMatchObject({ code: 'unknown', message: /outside its own hosts/ });
+  });
+
+  it('allows a download URL on the configured base URL origin', async () => {
+    server.use(
+      http.post('https://proxy.test/api/v1/services/audio/tts/SpeechSynthesizer', () =>
+        HttpResponse.text(
+          frame('sentence-synthesis', {
+            output: { audio: { url: 'https://proxy.test/out.mp3' } },
+          })
+        )
+      ),
+      http.get('https://proxy.test/out.mp3', () => HttpResponse.text('PROXY-AUDIO'))
+    );
+
+    const result = await provider.synthesize(
+      { text: '你好', voiceId: 'longanyang', signal },
+      config({ baseUrl: 'https://proxy.test' })
+    );
+
+    expect(new TextDecoder().decode(result.audio)).toBe('PROXY-AUDIO');
+  });
+
   it('returns the streamed WAV chunks of qwen3-tts-flash without timings', async () => {
     // qwen3-tts-flash streams WAV chunks and puts a download url on its
     // last frame, and reports no timings at all. The chunks win over the url,
@@ -525,7 +605,7 @@ describe('synthesize', () => {
       frame('sentence-synthesis', { output: { audio: { data: base64Of('RIFF-1') } } }) +
       frame('sentence-synthesis', { output: { audio: { data: base64Of('-2') } } }) +
       frame('sentence-end', {
-        output: { audio: { url: 'https://cdn.test/out.wav' }, sentence: { index: 0 } },
+        output: { audio: { url: DEFAULT_AUDIO_URL }, sentence: { index: 0 } },
       });
 
     server.use(http.post(ENDPOINT, () => HttpResponse.text(body)));
@@ -544,10 +624,10 @@ describe('synthesize', () => {
     server.use(
       http.post(ENDPOINT, () =>
         HttpResponse.text(
-          frame('sentence-synthesis', { output: { audio: { url: 'https://cdn.test/out.mp3' } } })
+          frame('sentence-synthesis', { output: { audio: { url: DEFAULT_AUDIO_URL } } })
         )
       ),
-      http.get('https://cdn.test/out.mp3', () => new HttpResponse(null, { status: 403 }))
+      http.get(DEFAULT_AUDIO_URL, () => new HttpResponse(null, { status: 403 }))
     );
 
     await expect(

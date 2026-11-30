@@ -10,9 +10,10 @@ import { isOpenSettingsMessage, openSettingsFor } from '~/lib/open-settings';
 import { PDF_VIEWER_PATH, syncPdfIntercept } from '~/lib/pdf/dnr';
 import { createPdfHandoff, decideActivation, encodeBase64 } from '~/lib/pdf/handoff';
 import { isPdfBytesRequest, PDF_BYTES, PDF_MISSING } from '~/lib/pdf/protocol';
-import { takePdfBytes } from '~/lib/pdf/tab';
+import { isOwnViewerUrl, takePdfBytes } from '~/lib/pdf/tab';
 import { PORT_NAME } from '~/lib/port';
 import type { RouterPort } from '~/lib/router';
+import { isOwnNonTabSender, isOwnSender, onAsyncMessage } from '~/lib/runtime';
 import { applyPlaybackSettings } from '~/lib/settings-effects';
 import { DEFAULT_SETTINGS, type Settings } from '~/lib/settings-store';
 
@@ -128,7 +129,13 @@ export default defineBackground(() => {
 
   // The reader's gear. `sidePanel.open()` is called before anything is awaited
   // so the click's transient activation is still live — see `open-settings.ts`.
+  //
+  // The sender is the reader, a content script in the tab the panel is for, so
+  // the tab is required and the id has to be this extension's: the message only
+  // names a tab and asks for a panel, and the panel it opens shows whatever
+  // that tab's reader is doing.
   browser.runtime.onMessage.addListener((message, sender) => {
+    if (!isOwnSender(sender)) return;
     if (!isOpenSettingsMessage(message)) return;
     const tabId = sender.tab?.id;
     if (tabId === undefined) return;
@@ -141,7 +148,12 @@ export default defineBackground(() => {
   // this is the only context that can hold them while the new tab boots. The
   // reply goes through `sendResponse` and the listener keeps the channel open
   // for it — the viewer's 2 s timeout assumes an answer, not a dropped message.
-  browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  //
+  // Only the viewer page may claim them: `isOwnViewerUrl` names this
+  // extension's own `pdf-viewer.html`, so neither another extension's viewer
+  // nor a content script can take a staged document away from it.
+  browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!isOwnSender(sender) || !isOwnViewerUrl(sender.url ?? '')) return;
     if (!isPdfBytesRequest(message)) return;
     const bytes = takePdfBytes(message.id);
     sendResponse(bytes ? { type: PDF_BYTES, bytes: encodeBase64(bytes) } : { type: PDF_MISSING });
@@ -154,10 +166,15 @@ export default defineBackground(() => {
   // to an offscreen document, and not `storage`. Answering the request means the
   // document has the policy before its first sentence, however many times Chrome
   // has closed it in between.
-  browser.runtime.onMessage.addListener((message) => {
-    if (!isCachePolicyRequest(message)) return;
-    return Promise.resolve(cachePolicyMessage(settings.cache));
-  });
+  //
+  // The request is made by `pullCachePolicy` in the offscreen document, which is
+  // not in a tab; a content script has one, so this is the boundary that keeps
+  // a page from asking what the user's cache budget is.
+  onAsyncMessage(
+    isCachePolicyRequest,
+    async () => cachePolicyMessage(settings.cache),
+    isOwnNonTabSender
+  );
 
   // Where the on-device engine downloads from. Same problem, same answer: the
   // choice is in `storage`, and the offscreen document cannot read it.
@@ -165,14 +182,18 @@ export default defineBackground(() => {
   // The service worker resolves `auto` here rather than handing the setting
   // down, because resolving means probing both mirrors and remembering the
   // winner — and only this context has the storage that remembers.
+  //
+  // Asked for by `pullModelSource` in the offscreen document, so the sender is
+  // not in a tab either.
   const models = new ModelStore({ storage: browser.storage.local });
-  browser.runtime.onMessage.addListener((message) => {
-    if (!isModelSourceRequest(message)) return;
-    return resolveDownloadSource();
-  });
+  onAsyncMessage(isModelSourceRequest, () => resolveDownloadSource(), isOwnNonTabSender);
 
   browser.runtime.onConnect.addListener((port) => {
     if (port.name !== PORT_NAME) return;
+    // Only the reader connects, and it is a content script. The port becomes a
+    // tab's session — its messages are read as that tab's state — so a port
+    // from anywhere else is not one this worker will speak to.
+    if (port.sender?.id !== browser.runtime.id) return;
     const tabId = port.sender?.tab?.id;
     if (tabId !== undefined) activeTabs.add(tabId);
 

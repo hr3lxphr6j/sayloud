@@ -92,6 +92,26 @@ export const DEFAULT_REGION = 'cn-beijing';
 export const DEFAULT_BASE_URL: string = REGION_BASE_URLS[DEFAULT_REGION];
 
 /**
+ * A workspace id becomes the leftmost label of the request host.
+ *
+ * The id is typed by the user and read back from storage, which other versions
+ * of the extension share, so it is not necessarily a hostname label. Anything
+ * else — `attacker.example/#` above all — would move the request, and the
+ * `Authorization: Bearer` sent with it, to a host the user did not choose.
+ */
+const WORKSPACE_ID = /^[A-Za-z0-9_-]+$/;
+
+/** A region is a hostname label too, and is checked for the same reason. */
+const REGION_ID = /^[a-z0-9-]+$/;
+
+/** Refuse a value that would change the host rather than being one label of it. */
+function requireHostLabel(name: string, value: string, pattern: RegExp): void {
+  if (!pattern.test(value)) {
+    throw new ProviderError('unknown', `invalid DashScope ${name}: ${JSON.stringify(value)}`);
+  }
+}
+
+/**
  * The workspace-scoped host for CosyVoice and Qwen-Audio-TTS.
  *
  * The live test measured the workspace domain and the general domain both
@@ -102,8 +122,11 @@ export const DEFAULT_BASE_URL: string = REGION_BASE_URLS[DEFAULT_REGION];
  * `{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com`; the workspace domain was
  * exercised on the Beijing region only, so that form is `assumed:`.
  */
-const WORKSPACE_HOST = (workspaceId: string, region: string): string =>
-  `https://${workspaceId}.${region}.maas.aliyuncs.com`;
+const WORKSPACE_HOST = (workspaceId: string, region: string): string => {
+  requireHostLabel('workspace id', workspaceId, WORKSPACE_ID);
+  requireHostLabel('region', region, REGION_ID);
+  return `https://${workspaceId}.${region}.maas.aliyuncs.com`;
+};
 
 /** assumed: the SpeechSynthesizer service path (the host above is verified). */
 const SYNTHESIZE_PATH = '/api/v1/services/audio/tts/SpeechSynthesizer';
@@ -399,7 +422,7 @@ export class DashscopeProvider implements Provider {
       });
     }
 
-    const { audio, mime } = await resolveAudio(stream, request.signal);
+    const { audio, mime } = await resolveAudio(stream, request.signal, baseUrl);
     const aligned = resolveTimings(request.text, stream.words);
 
     return {
@@ -424,7 +447,14 @@ function resolveBaseUrl(
   region: keyof typeof REGION_BASE_URLS,
   workspaceId?: string
 ): string {
+  // Checked before the `baseUrl` shortcut: the workspace header carries the id
+  // even when the request itself goes somewhere else.
+  if (workspaceId) requireHostLabel('workspace id', workspaceId, WORKSPACE_ID);
   if (baseUrl) return baseUrl;
+  requireHostLabel('region', region, REGION_ID);
+  if (!Object.hasOwn(REGION_BASE_URLS, region)) {
+    throw new ProviderError('unknown', `unknown DashScope region: ${JSON.stringify(region)}`);
+  }
   if (workspaceId) return WORKSPACE_HOST(workspaceId, region);
   return REGION_BASE_URLS[region];
 }
@@ -534,6 +564,42 @@ function collectWords(output: Record<string, unknown>, collector: WordCollector)
   }
 }
 
+/** The domain DashScope's signed audio downloads are served from. */
+const AUDIO_HOST = 'aliyuncs.com';
+
+/**
+ * True for a download URL a response may be trusted to point `fetch` at.
+ *
+ * The URL arrives inside the service's response, so it is data, not a setting:
+ * a confused or compromised answer must not be able to aim the extension at an
+ * arbitrary host, nor downgrade the download to plain http. DashScope serves
+ * the files from an OSS bucket under `aliyuncs.com`. A configured `baseUrl` (a
+ * proxy a test or the user set up) may answer with its own origin — that is the
+ * one host the user already chose to send the key to.
+ */
+function isTrustedAudioUrl(value: string, baseUrl: string | undefined): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+
+  if (baseUrl) {
+    try {
+      if (url.origin === new URL(baseUrl).origin) return true;
+    } catch {
+      // A base URL that does not parse vouches for nothing.
+    }
+  }
+
+  return (
+    url.protocol === 'https:' &&
+    (url.hostname === AUDIO_HOST || url.hostname.endsWith(`.${AUDIO_HOST}`))
+  );
+}
+
 /**
  * Produce the audio bytes.
  *
@@ -543,13 +609,17 @@ function collectWords(output: Record<string, unknown>, collector: WordCollector)
  */
 async function resolveAudio(
   stream: StreamResult,
-  signal: AbortSignal
+  signal: AbortSignal,
+  baseUrl: string | undefined
 ): Promise<{ audio: ArrayBuffer; mime: string }> {
   if (stream.chunks.length > 0) {
     return { audio: concatChunks(stream.chunks), mime: AUDIO_MIME };
   }
 
   if (stream.audioUrl) {
+    if (!isTrustedAudioUrl(stream.audioUrl, baseUrl)) {
+      throw new ProviderError('unknown', 'DashScope returned an audio URL outside its own hosts');
+    }
     const response = await sendRequest(stream.audioUrl, { signal });
     if (!response.ok) {
       throw new ProviderError(

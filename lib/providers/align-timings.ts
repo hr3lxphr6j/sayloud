@@ -198,14 +198,25 @@ function alignChars(
   for (const entry of chars) raw += entry.char;
   if (raw.length === 0) return undefined;
 
+  // One slot per UTF-16 unit, because that is what the segmenter reports and
+  // what a sentence offset counts in. A provider that reports one entry per
+  // code point (an emoji, a U+2xxxx character) fills two slots with the same
+  // times; indexing `chars` directly would drift by one unit per surrogate and
+  // end up reading past the end of the array.
+  const slots: Array<{ startMs: number; endMs: number }> = [];
+  for (const entry of chars) {
+    for (let unit = 0; unit < entry.char.length; unit += 1) slots.push(entry);
+  }
+  if (slots.length !== raw.length) return undefined;
+
   const segments = segmentWords(raw);
   if (!segments) return undefined;
 
   const words: Array<{ text: string; startMs: number; endMs: number; start: number; end: number }> =
     [];
   for (const segment of segments) {
-    const first = chars[segment.start];
-    const last = chars[segment.end - 1];
+    const first = slots[segment.start];
+    const last = slots[segment.end - 1];
     if (!first || !last) return undefined;
     words.push({
       text: segment.text,

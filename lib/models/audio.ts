@@ -211,20 +211,48 @@ async function cutToFit(text: string, measure: Measure, offset: number): Promise
   const clauses = splitClauses(text);
   const parts =
     clauses.length > 1
-      ? locate(clauses, text)
+      ? // `locate` answers offsets into `text`, not into the sentence — the
+        // parent's own offset is what turns one into the other.
+        locate(clauses, text).map((part) => ({
+          text: part.text,
+          start: childOffset(offset, part.start),
+        }))
       : // No punctuation to cut at — a single unbroken clause longer than the
         // model's limit. Halving is arbitrary but it is the only cut available,
         // and it terminates because every step strictly shrinks the text.
-        [
-          { text: text.slice(0, Math.floor(text.length / 2)), start: offset },
-          {
-            text: text.slice(Math.floor(text.length / 2)),
-            start: offset + Math.floor(text.length / 2),
-          },
-        ];
+        halve(text, offset);
 
   const cut = await Promise.all(parts.map((part) => cutToFit(part.text, measure, part.start)));
   return cut.flat();
+}
+
+/**
+ * The two halves of `text`, each with its place in the sentence.
+ *
+ * The cut is never allowed to fall inside a UTF-16 surrogate pair: half of a
+ * code point on each side of it is not text the tokenizer can encode, and each
+ * piece would hand the model a replacement character it never read.
+ */
+function halve(text: string, offset: number): Array<{ text: string; start: number }> {
+  let cut = Math.floor(text.length / 2);
+  const at = text.charCodeAt(cut);
+  if (at >= 0xdc00 && at <= 0xdfff) cut += 1;
+
+  return [
+    { text: text.slice(0, cut), start: childOffset(offset, 0) },
+    { text: text.slice(cut), start: childOffset(offset, cut) },
+  ];
+}
+
+/**
+ * A child piece's place in the sentence: the parent's offset plus the child's.
+ *
+ * `-1` is contagious on purpose. It marks a piece whose text could not be found
+ * in its parent, so a child of an unanchored piece is unanchored too — adding
+ * an offset to one would invent a position and highlight the wrong words.
+ */
+function childOffset(offset: number, start: number): number {
+  return offset < 0 || start < 0 ? -1 : offset + start;
 }
 
 /**

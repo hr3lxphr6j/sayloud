@@ -19,7 +19,9 @@
  *
  * The subscription key is appended to the WebSocket URL by the SDK. Nothing
  * here logs or includes that URL in an error: a leaked query string would leak
- * the key, so errors carry only the SDK's own code and message.
+ * the key, so errors carry only the SDK's own code and message — and that
+ * message is scrubbed of the key in `azure-sdk.ts`, because the SDK hands it
+ * back with the request URL still in it.
  */
 
 import { alignTimings } from './align-timings';

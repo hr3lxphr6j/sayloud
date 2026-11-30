@@ -214,6 +214,50 @@ describe('planPieces', () => {
     }
   });
 
+  it('gives a deep piece its real place in the sentence, not its place in its parent', async () => {
+    // Two clauses, each four times the cap: the sentence is cut at its comma
+    // first, and each half is then cut again on its own — so a deep piece's
+    // offsets only line up if every level adds the one above it.
+    const text = `${'a'.repeat(1200)}，${'b'.repeat(1200)}。`;
+    const pieces = await planPieces(text, perCharacter);
+
+    expect(pieces.map((piece) => piece.text).join('')).toBe(text);
+    // Pieces tile the sentence, so each one's true position is the first place
+    // its text appears at or after the previous piece.
+    let cursor = 0;
+    for (const piece of pieces) {
+      expect(piece.charStart).toBe(text.indexOf(piece.text, cursor));
+      cursor = piece.charStart + piece.text.length;
+    }
+    // The deepest pieces (inside the second clause) are the ones a missing
+    // parent offset would have placed inside the first clause.
+    const fromSecondClause = pieces.filter((piece) => piece.charStart > 1201);
+    expect(fromSecondClause.length).toBeGreaterThan(1);
+    for (const piece of fromSecondClause) {
+      expect(text.slice(piece.charStart, piece.charStart + piece.text.length)).toBe(piece.text);
+    }
+  });
+
+  it('never splits a surrogate pair when halving', async () => {
+    // The cut lands mid-emoji for the first split, and mid-pair again on each
+    // side: a lone surrogate is not a character the tokenizer can encode.
+    const text = `x${'😀'.repeat(500)}`;
+    const pieces = await planPieces(text, perCharacter);
+
+    expect(pieces.map((piece) => piece.text).join('')).toBe(text);
+    for (const piece of pieces) {
+      const first = piece.text.charCodeAt(0);
+      const last = piece.text.charCodeAt(piece.text.length - 1);
+      // A piece may not begin on a low surrogate or end on a high one: either
+      // means the cut fell between the two halves of one code point.
+      expect(first >= 0xdc00 && first <= 0xdfff).toBe(false);
+      expect(last >= 0xd800 && last <= 0xdbff).toBe(false);
+    }
+    // 501 code points, one 'x' and 500 emoji: a cut through a pair would come
+    // back as two lone surrogates and count 502.
+    expect(pieces.reduce((sum, piece) => sum + [...piece.text].length, 0)).toBe(501);
+  });
+
   it('never emits a piece the model would truncate', async () => {
     // Mixed: clauses of wildly different sizes, one of them over the cap.
     const text = `${'a,'.repeat(200)}${'b'.repeat(700)}${'c,'.repeat(200)}`;

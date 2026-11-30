@@ -1,5 +1,19 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fakeBrowser } from 'wxt/testing/fake-browser';
+import { PDF_VIEWER_PATH } from '~/lib/pdf/dnr';
 import { isOwnViewerUrl, isPdfTab, stagePdfBytes, takePdfBytes } from '~/lib/pdf/tab';
+
+/** The page `runtime.getURL` is made to answer with, on the id the urls below use. */
+const VIEWER_URL = 'chrome-extension://abc/pdf-viewer.html';
+
+const getURL = vi.fn((path: string) => `chrome-extension://abc${path}`);
+
+beforeEach(() => {
+  getURL.mockClear();
+  // `isOwnViewerUrl` names the viewer through `runtime.getURL`, and the fake
+  // browser leaves that unimplemented.
+  fakeBrowser.runtime.getURL = getURL;
+});
 
 describe('isPdfTab', () => {
   it('recognises a local pdf', () => {
@@ -19,11 +33,7 @@ describe('isPdfTab', () => {
   });
 
   it('does not treat the pdf viewer page as a document to read', () => {
-    expect(
-      isPdfTab({
-        url: 'chrome-extension://abc/pdf-viewer.html#3f4d2c1a-0000-4000-8000-000000000000',
-      })
-    ).toBe(false);
+    expect(isPdfTab({ url: `${VIEWER_URL}#3f4d2c1a-0000-4000-8000-000000000000` })).toBe(false);
   });
 
   it('follows the built-in viewer to the document it opened', () => {
@@ -46,12 +56,35 @@ describe('isPdfTab', () => {
 
 describe('isOwnViewerUrl', () => {
   it('recognises the viewer page itself', () => {
-    expect(isOwnViewerUrl('chrome-extension://abc/pdf-viewer.html#missing')).toBe(true);
+    expect(isOwnViewerUrl(`${VIEWER_URL}#missing`)).toBe(true);
+    expect(getURL).toHaveBeenCalledWith(PDF_VIEWER_PATH);
+  });
+
+  it('recognises the viewer page with no suffix, or with a query', () => {
+    expect(isOwnViewerUrl(VIEWER_URL)).toBe(true);
+    expect(isOwnViewerUrl(`${VIEWER_URL}?id=1`)).toBe(true);
+  });
+
+  it("is not fooled by another extension's page of the same name", () => {
+    expect(isOwnViewerUrl('chrome-extension://other-extension/pdf-viewer.html#missing')).toBe(
+      false
+    );
+  });
+
+  it('is not fooled by a longer path on its own origin', () => {
+    expect(isOwnViewerUrl(`${VIEWER_URL}.bak`)).toBe(false);
+    expect(isOwnViewerUrl(`${VIEWER_URL}/index.html`)).toBe(false);
   });
 
   it('is not fooled by a document or a page with the same name', () => {
     expect(isOwnViewerUrl('https://example.com/pdf-viewer.html')).toBe(false);
     expect(isOwnViewerUrl('chrome-extension://abc/reader.html')).toBe(false);
+  });
+
+  it('takes the viewer url from the caller rather than from the browser', () => {
+    const injected = 'chrome-extension://other-extension/pdf-viewer.html';
+    expect(isOwnViewerUrl(`${injected}#missing`, injected)).toBe(true);
+    expect(isOwnViewerUrl(`${VIEWER_URL}#missing`, injected)).toBe(false);
   });
 });
 

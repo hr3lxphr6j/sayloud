@@ -145,7 +145,6 @@ export class KokoroEngine {
         if (inFlight.controller.signal.aborted) throw abortError();
         const rendered = await this.render(piece, voiceId, lang);
         chunks.push(rendered.audio);
-        console.warn('[dbg] spans?', piece.spans !== undefined, 'durs?', rendered.durations !== undefined, JSON.stringify(rendered.durations));
         if (piece.spans !== undefined && rendered.durations !== undefined) {
           timings.push(
             ...wordTimings(
@@ -296,15 +295,3 @@ export class KokoroEngine {
  * 256 × 509 floats into the file.
  */
 const STYLE_SPAN = 256;
-
-/**
- * The characters that survive the model's tokenizer, verbatim.
- *
- * The Rust phonemizer's vocabulary gate refuses any phoneme string holding a
- * character outside the model's vocabulary, and every vocabulary character
- * survives the tokenizer's own normalizer — measured against `tokenizer.json`
- * the same way `crates/phonemize`'s `KOKORO_PUNCTUATION` was — so a phoneme's
- * character index *is* its token index, offset by the BOS the tokenizer adds.
- * The length check below is what catches that assumption breaking, instead of
- * letting a misaligned highlight ship.
- */

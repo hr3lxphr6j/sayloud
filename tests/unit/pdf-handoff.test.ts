@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fakeBrowser } from 'wxt/testing/fake-browser';
 import {
   createPdfHandoff,
   decideActivation,
@@ -10,6 +11,12 @@ import {
 
 const VIEWER_URL = 'chrome-extension://abc/pdf-viewer.html';
 
+beforeEach(() => {
+  // `isOwnViewerUrl` names the viewer through `runtime.getURL`, and the fake
+  // browser leaves that unimplemented.
+  fakeBrowser.runtime.getURL = (path: string) => `chrome-extension://abc${path}`;
+});
+
 describe('decideActivation', () => {
   it('ignores the viewer page itself before anything else', () => {
     // A second viewer would nest inside the one already showing the document,
@@ -18,6 +25,19 @@ describe('decideActivation', () => {
       kind: 'ignore',
       reason: 'own-viewer',
     });
+  });
+
+  it("does not mistake another extension's viewer page for its own", () => {
+    // The old check only looked for `pdf-viewer.html` behind any extension
+    // origin, which meant another extension's page was skipped as if the
+    // reader already had the document. Nothing is known about this tab yet, so
+    // the probe is what decides.
+    expect(
+      decideActivation({
+        url: 'chrome-extension://other-extension/pdf-viewer.html#missing',
+        hasPort: false,
+      })
+    ).toEqual({ kind: 'probe' });
   });
 
   it('opens the viewer for a url that ends in .pdf, without probing', () => {

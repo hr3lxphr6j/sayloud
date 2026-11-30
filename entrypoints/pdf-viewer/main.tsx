@@ -55,7 +55,12 @@ import {
   type SearchUiState,
   sidebarLabels,
 } from './chrome-ui';
-import { DEFAULT_DOCUMENT_NAME, documentNameFromUrl, requestBytes } from './load-bytes';
+import {
+  DEFAULT_DOCUMENT_NAME,
+  documentNameFromUrl,
+  pdfBytesFromResponse,
+  requestBytes,
+} from './load-bytes';
 import { appendSync } from './sync';
 import { PdfViewer, type ViewerApi, type ViewerSearchState } from './viewer';
 
@@ -323,15 +328,32 @@ function start(): void {
  * which is also what lets this cross-origin request read the response;
  * `credentials: 'include'` keeps a PDF behind a session cookie readable where
  * the browser is willing to send that cookie.
+ *
+ * That is exactly why the URL cannot be taken at face value. The fragment is
+ * writable by any page that can frame this one, so the document is untrusted
+ * input from the first byte to the last: a framed viewer refuses the redirect
+ * outright, and `pdfBytesFromResponse` checks the type, the size and the
+ * `%PDF-` magic before PDFium is asked to parse anything.
  */
 async function openIntercepted(url: string): Promise<void> {
+  // A hostile page can frame `pdf-viewer.html#url=http://intranet/secret.pdf`
+  // and have this extension's origin fetch the document with the reader's
+  // cookies. Nothing rendered here is visible to the framer, but the request
+  // and the engine are, so a redirected document is never opened in a frame.
+  if (window.self !== window.top) {
+    show('missing');
+    return;
+  }
+
   let bytes: ArrayBuffer | null = null;
   try {
     const response = await fetch(url, {
       credentials: 'include',
       signal: AbortSignal.timeout(INTERCEPT_TIMEOUT_MS),
     });
-    if (response.ok) bytes = await response.arrayBuffer();
+    // `ok` is not a verdict on the document: a redirect can land on a login
+    // page or an error page served with 200.
+    if (response.ok) bytes = await pdfBytesFromResponse(response);
   } catch (error) {
     console.error('[SayLoud] cannot fetch the redirected pdf', error);
   }

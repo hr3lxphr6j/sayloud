@@ -4,7 +4,8 @@
  * Opened as an extension page rather than injected, because a PDF tab has no
  * prose for the content script's extractor to find. One test covers the file
  * picker, one the toolbar handoff, and one the missing-bytes screen both of
- * them fall back to.
+ * them fall back to; three more cover the redirect path, which is the one fed
+ * by an attacker-writable URL and therefore has to check what it opened.
  */
 import path from 'node:path';
 import { BASE_URL, control, expect, test } from './fixtures';
@@ -141,5 +142,49 @@ test.describe('the pdf viewer', () => {
     await expect.poll(() => zoom.innerText(), { timeout: 10_000 }).not.toBe(before);
     await expect(page.locator('.pdf-text-layer')).toContainText('Hello');
     expect(await page.locator('.pdf-highlight-rect').count()).toBeGreaterThan(0);
+  });
+
+  /**
+   * The redirect path, end to end: `#url=…` is fetched by the page itself and
+   * the response is what decides whether there is a document at all.
+   */
+  test('opens the document a redirect named in its fragment', async ({ page, extensionId }) => {
+    await page.goto(
+      `chrome-extension://${extensionId}/pdf-viewer.html#url=${BASE_URL}/pdf/hello.pdf`
+    );
+
+    await expect(page.locator('.pdf-text-layer')).toContainText('Hello', { timeout: 15_000 });
+  });
+
+  test('refuses a redirect that lands on a page instead of a document', async ({
+    page,
+    extensionId,
+  }) => {
+    // A 200 is not a document: this is an HTML page, and the viewer's
+    // Content-Type gate is what refuses it before PDFium runs.
+    await page.goto(
+      `chrome-extension://${extensionId}/pdf-viewer.html#url=${BASE_URL}/pages/article.html`
+    );
+
+    await expect(page.getByText('This PDF could not be read')).toBeVisible();
+    await expect(page.locator('.pdf-text-layer')).toHaveCount(0);
+  });
+
+  /**
+   * The viewer is web accessible, so a page can frame it and point the fragment
+   * at an arbitrary http(s) URL — which would make this extension fetch it with
+   * the reader's cookies. The frame check is what stops that before the request.
+   */
+  test('refuses to follow a redirect from inside a frame', async ({ page, extensionId }) => {
+    await page.goto(`${BASE_URL}/pages/empty.html`);
+    await page.evaluate((src) => {
+      const frame = document.createElement('iframe');
+      frame.src = src;
+      document.body.append(frame);
+    }, `chrome-extension://${extensionId}/pdf-viewer.html#url=${BASE_URL}/pdf/hello.pdf`);
+
+    const framed = page.frameLocator('iframe');
+    await expect(framed.getByText('This PDF could not be read')).toBeVisible();
+    await expect(framed.locator('.pdf-text-layer')).toHaveCount(0);
   });
 });

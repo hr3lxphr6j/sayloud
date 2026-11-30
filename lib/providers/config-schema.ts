@@ -502,14 +502,30 @@ export interface FieldError {
 /** Field key to what is wrong with it. */
 export type FieldErrors = Record<string, FieldError>;
 
-/** True for an absolute http(s) URL, the only thing a `url` field may hold. */
+/**
+ * True for an absolute http(s) URL a `url` field may hold.
+ *
+ * Every `url` field is a base URL that the adapter appends a path to, so it may
+ * carry neither a query nor a fragment: either one would swallow the appended
+ * path. Credentials in the URL are refused too — they would be sent on every
+ * request, and a saved config is read back from storage that other versions of
+ * the extension share, so the value is not necessarily one the form wrote.
+ */
 export function isHttpUrl(text: string): boolean {
+  let url: URL;
   try {
-    const url = new URL(text);
-    return url.protocol === 'http:' || url.protocol === 'https:';
+    url = new URL(text);
   } catch {
     return false;
   }
+
+  return (
+    (url.protocol === 'http:' || url.protocol === 'https:') &&
+    url.username === '' &&
+    url.password === '' &&
+    url.search === '' &&
+    url.hash === ''
+  );
 }
 
 /** Render a header map as the `Name: Value` lines the textarea shows. */
@@ -689,6 +705,11 @@ function coerceStored(field: FieldSpec, raw: unknown): unknown {
     case 'boolean':
       return typeof raw === 'boolean' ? raw : undefined;
 
+    case 'url':
+      // Checked on the way out of storage as well as in the form: a config from
+      // an older version (or another writer) never passed through the form.
+      return typeof raw === 'string' && isHttpUrl(raw) ? raw : undefined;
+
     case 'select':
       if (typeof raw !== 'string') return undefined;
       if (field.options?.some((option) => option.value === raw)) return raw;
@@ -699,7 +720,14 @@ function coerceStored(field: FieldSpec, raw: unknown): unknown {
 
     case 'kv':
       if (!isRecord(raw)) return undefined;
-      return Object.values(raw).every((value) => typeof value === 'string') ? raw : undefined;
+      // The form's textarea goes through `parseHeaderLines`, but a stored map
+      // bypasses it. A key no RFC 9110 token can spell is a header the server
+      // would ignore at best, so the whole map is dropped rather than sent.
+      return Object.entries(raw).every(
+        ([name, value]) => typeof value === 'string' && HEADER_NAME.test(name)
+      )
+        ? raw
+        : undefined;
 
     default:
       // An empty string is "not set", not a value worth keeping.

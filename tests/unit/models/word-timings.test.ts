@@ -24,13 +24,7 @@ describe('wordTimings', () => {
     // is estimated: the scale is the audio's own length, not a fixed
     // samples-per-frame — the fixed frame drifts 200 ms over a three-second
     // sentence at speed 1.25, and this does not drift at all.
-    const timings = wordTimings(
-      'həlˈoʊ',
-      [0.5, 1, 1, 1, 1, 1, 1, 0.5],
-      SPANS,
-      PIECE_SAMPLES,
-      0
-    );
+    const timings = wordTimings('həlˈoʊ', [0.5, 1, 1, 1, 1, 1, 1, 0.5], SPANS, PIECE_SAMPLES, 0);
 
     expect(timings[0]?.startMs).toBeCloseTo(100 * (0.5 / 7), 6);
     expect(timings[0]?.endMs).toBeCloseTo(100 * (3.5 / 7), 6);
@@ -61,13 +55,19 @@ describe('wordTimings', () => {
     // was what dropped word timings for all of those sentences.
     const ipa = 'ʂɻ\u0329 i.';
     // Six characters, five of which survive the normalizer → seven tokens.
-    const timings = wordTimings(ipa, [0.5, 1, 1, 1, 1, 1, 0.5], [
-      // The first word's phonemes end *after* the stripped mark: the mark
-      // belongs to the word it syllabifies, and contributes no token of its
-      // own.
-      { charStart: 0, charEnd: 2, phonemeStart: 0, phonemeEnd: 3 },
-      { charStart: 4, charEnd: 5, phonemeStart: 4, phonemeEnd: 5 },
-    ], PIECE_SAMPLES, 0);
+    const timings = wordTimings(
+      ipa,
+      [0.5, 1, 1, 1, 1, 1, 0.5],
+      [
+        // The first word's phonemes end *after* the stripped mark: the mark
+        // belongs to the word it syllabifies, and contributes no token of its
+        // own.
+        { charStart: 0, charEnd: 2, phonemeStart: 0, phonemeEnd: 3 },
+        { charStart: 4, charEnd: 5, phonemeStart: 4, phonemeEnd: 5 },
+      ],
+      PIECE_SAMPLES,
+      0
+    );
 
     // Σ6 frames: word 1 owns frames 0.5..2.5, word 2 owns 3.5..4.5 — the mark
     // contributed none, and the space between the words got the frames that
@@ -86,14 +86,10 @@ describe('wordTimings', () => {
   });
 
   it('answers nothing when there is no audio to scale to', () => {
-    expect(
-      wordTimings('həlˈoʊ', [0.5, 1, 1, 1, 1, 1, 1, 0.5], SPANS, 0, 0)
-    ).toEqual([]);
+    expect(wordTimings('həlˈoʊ', [0.5, 1, 1, 1, 1, 1, 1, 0.5], SPANS, 0, 0)).toEqual([]);
   });
 
   it('answers nothing when the durations are all zero', () => {
-    expect(wordTimings('həlˈoʊ', [0, 0, 0, 0, 0, 0, 0, 0], SPANS, PIECE_SAMPLES, 0)).toEqual(
-      []
-    );
+    expect(wordTimings('həlˈoʊ', [0, 0, 0, 0, 0, 0, 0, 0], SPANS, PIECE_SAMPLES, 0)).toEqual([]);
   });
 });

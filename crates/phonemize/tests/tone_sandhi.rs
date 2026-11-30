@@ -78,9 +78,9 @@ impl Harness {
     /// 儿 onto what precedes it.
     fn words(&self, text: &str) -> Vec<String> {
         let plan = self.planned(text);
-        let mut out = Vec::with_capacity(plan.word_lengths.len());
+        let mut out = Vec::with_capacity(plan.word_syllable_lengths.len());
         let mut at = 0;
-        for length in &plan.word_lengths {
+        for length in &plan.word_syllable_lengths {
             out.push(plan.syllables[at..at + length].concat());
             at += length;
         }
@@ -126,7 +126,7 @@ fn two_third_tone_words_are_merged_before_the_rule_runs() {
     // 我 很 好 is three words to jieba and three third tones, so the merge pass
     // glues all three into one and the three-character rule sees 我/很好.
     assert_eq!(h.plan("我很好"), ["wo3", "hen2", "hao3"]);
-    assert_eq!(h.planned("我很好").word_lengths, [3]);
+    assert_eq!(h.planned("我很好").word_syllable_lengths, [3]);
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn an_aspect_marker_that_is_its_own_word_is_neutral() {
     let Some(h) = harness() else { return };
     // 走了 is two words, not one: 了 is its own word and its own tag.
     assert_eq!(h.plan("走了"), ["zou3", "le0"]);
-    assert_eq!(h.planned("走了").word_lengths, [1, 1]);
+    assert_eq!(h.planned("走了").word_syllable_lengths, [1, 1]);
 }
 
 #[test]
@@ -345,9 +345,12 @@ fn a_word_list_entry_matches_the_end_of_a_longer_word() {
 fn an_er_at_the_end_of_a_word_is_a_coda() {
     let Some(h) = harness() else { return };
     // 玩儿 — the user's second report. One syllable, and the reference spells it
-    // `w` + `uanr2`, so the syllable keeps its final and gains the coda.
+    // `w` + `uanr2`, so the syllable keeps its final and gains the coda. Two
+    // characters, one syllable: the erhua is what makes the two counts differ.
     assert_eq!(h.plan("玩儿"), ["wanr2"]);
-    assert_eq!(h.planned("玩儿").word_lengths, [1]);
+    let plan = h.planned("玩儿");
+    assert_eq!(plan.word_syllable_lengths, [1]);
+    assert_eq!(plan.word_char_lengths, [2]);
 }
 
 #[test]
@@ -357,7 +360,9 @@ fn the_er_that_becomes_a_coda_need_not_be_its_own_word() {
     // makes them the same case.
     assert_eq!(h.plan("门儿"), ["menr2"]);
     assert_eq!(h.plan("玩儿一会儿"), ["wanr2", "yi2", "huir4"]);
-    assert_eq!(h.planned("玩儿一会儿").word_lengths, [1, 2]);
+    let plan = h.planned("玩儿一会儿");
+    assert_eq!(plan.word_syllable_lengths, [1, 2]);
+    assert_eq!(plan.word_char_lengths, [2, 3]);
 }
 
 #[test]
@@ -410,7 +415,7 @@ fn a_name_is_not_erhua() {
     // 小雨儿 is tagged `nr` — a name — and the reference declines to erhua a
     // name. The 儿 stays a syllable, so this is one syllable longer than 玩儿.
     assert_eq!(h.plan("小雨儿"), ["xiao2", "yu3", "er2"]);
-    assert_eq!(h.planned("小雨儿").word_lengths, [3]);
+    assert_eq!(h.planned("小雨儿").word_syllable_lengths, [3]);
 }
 
 #[test]
@@ -458,7 +463,7 @@ fn yi_between_two_copies_of_a_verb_joins_them() {
     // 听 一 听 is three words to jieba, and the reference glues all three so that
     // the 一 can be neutral.
     assert_eq!(h.words("看一看"), ["kan4yi0kan4"]);
-    assert_eq!(h.planned("看一看").word_lengths, [3]);
+    assert_eq!(h.planned("看一看").word_syllable_lengths, [3]);
 }
 
 #[test]
@@ -482,18 +487,35 @@ fn the_merged_words_still_cover_the_run() {
         "我们中出了一个叛徒",
     ] {
         let plan = h.planned(text);
+        // The syllables are grouped by word, so the syllable counts cover them.
         assert_eq!(
-            plan.word_lengths.iter().sum::<usize>(),
+            plan.word_syllable_lengths.iter().sum::<usize>(),
             plan.syllables.len(),
             "{text:?}: the words do not cover the syllables"
         );
+        // The input ranges are characters of the run, so the character counts
+        // cover the run — erhua removes a syllable and no character.
+        assert_eq!(
+            plan.word_char_lengths.iter().sum::<usize>(),
+            text.chars().count(),
+            "{text:?}: the words do not cover the characters"
+        );
         assert!(
-            plan.word_lengths.iter().all(|length| *length > 0),
+            plan.word_syllable_lengths.iter().all(|length| *length > 0),
             "{text:?}: an empty word"
         );
         assert!(
             plan.syllables.len() <= text.chars().count(),
             "{text:?}: erhua can only remove syllables"
+        );
+        // Erhua is the only thing that makes the two counts disagree, and it
+        // never makes them disagree the other way.
+        assert!(
+            plan.word_syllable_lengths
+                .iter()
+                .zip(&plan.word_char_lengths)
+                .all(|(syllables, characters)| syllables <= characters),
+            "{text:?}: more syllables than characters"
         );
     }
 }

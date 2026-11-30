@@ -25,6 +25,46 @@ function fakeArea(initial: Record<string, unknown> = {}) {
   return { area, data };
 }
 
+/**
+ * A `navigator.locks` stand-in that really serializes, per lock name.
+ *
+ * Two stores in one test process stand in for two contexts (the side panel and
+ * the options page): they share no queue, so only a lock can order them.
+ */
+function fakeLocks() {
+  const tails = new Map<string, Promise<unknown>>();
+  const requested: string[] = [];
+  const manager = {
+    request<T>(name: string, callback: () => Promise<T>): Promise<T> {
+      requested.push(name);
+      const previous = tails.get(name) ?? Promise.resolve();
+      const run = previous.then(callback, callback);
+      tails.set(
+        name,
+        run.then(
+          () => undefined,
+          () => undefined
+        )
+      );
+      return run;
+    },
+  };
+  return { manager, requested };
+}
+
+/**
+ * Installs `manager` as `navigator.locks` for one test; returns the undo.
+ *
+ * `happy-dom` puts `locks` on the prototype with no `request`, so an own
+ * property shadows it and deleting that property restores the stub.
+ */
+function withLocks(manager: unknown): () => void {
+  Object.defineProperty(navigator, 'locks', { value: manager, configurable: true, writable: true });
+  return () => {
+    Reflect.deleteProperty(navigator, 'locks');
+  };
+}
+
 const DASHSCOPE: ProviderConfig = {
   provider: 'dashscope',
   apiKey: 'sk-1',
@@ -268,5 +308,117 @@ describe('ConfigStore', () => {
     });
 
     expect(await store.getVoiceNames()).toEqual({ dashscope: { b: 'Kept' } });
+  });
+});
+
+describe('ConfigStore writes under concurrency', () => {
+  it('keeps both providers when two saves overlap', async () => {
+    const fake = fakeArea();
+    const store = new ConfigStore(fake.area);
+
+    await Promise.all([store.saveConfig(DASHSCOPE), store.saveConfig(VOLCENGINE)]);
+
+    // Both used to read the same saved map and write back only their own
+    // addition, so whichever finished last dropped the other provider.
+    expect(fake.data.get(PROVIDER_CONFIGS_KEY)).toEqual({
+      dashscope: DASHSCOPE,
+      volcengine: VOLCENGINE,
+    });
+  });
+
+  it('keeps a save that overlaps a forget of another provider', async () => {
+    const fake = fakeArea();
+    const store = new ConfigStore(fake.area);
+    await store.saveConfig(VOLCENGINE);
+
+    await Promise.all([store.forgetConfig('volcengine'), store.saveConfig(DASHSCOPE)]);
+
+    expect(await store.getSavedConfigs()).toEqual({ dashscope: DASHSCOPE });
+  });
+
+  it('does not activate a provider another write is forgetting', async () => {
+    const fake = fakeArea();
+    const store = new ConfigStore(fake.area);
+    await store.saveConfig(DASHSCOPE);
+
+    // Without serialization the activation reads the config the forget is about
+    // to delete and writes it into the active slot, resurrecting a saved key
+    // that no longer exists.
+    await Promise.all([store.forgetConfig('dashscope'), store.setActiveConfig('dashscope')]);
+
+    expect(await store.getConfig()).toBeNull();
+    expect(await store.getSavedConfigs()).toEqual({});
+  });
+
+  it('keeps both voices chosen at the same time', async () => {
+    const fake = fakeArea();
+    const store = new ConfigStore(fake.area);
+
+    await Promise.all([
+      store.saveSelectedVoice('dashscope', 'longxiaochun'),
+      store.saveSelectedVoice('azure', 'zh-CN-XiaoxiaoNeural'),
+    ]);
+
+    expect(fake.data.get(SELECTED_VOICES_KEY)).toEqual({
+      azure: 'zh-CN-XiaoxiaoNeural',
+      dashscope: 'longxiaochun',
+    });
+  });
+
+  it('keeps both voice names remembered at the same time', async () => {
+    const fake = fakeArea();
+    const store = new ConfigStore(fake.area);
+
+    await Promise.all([
+      store.saveVoiceName('dashscope', 'a', 'A'),
+      store.saveVoiceName('dashscope', 'b', 'B'),
+    ]);
+
+    expect(fake.data.get(VOICE_NAMES_KEY)).toEqual({ dashscope: { a: 'A', b: 'B' } });
+  });
+
+  it('writes again after a write failed', async () => {
+    const fake = fakeArea();
+    let failNext = true;
+    const flaky: LocalStorageArea = {
+      get: (keys) => fake.area.get(keys),
+      async set(items) {
+        if (failNext) {
+          failNext = false;
+          throw new Error('quota exceeded');
+        }
+        await fake.area.set(items);
+      },
+    };
+    const store = new ConfigStore(flaky);
+
+    await expect(store.saveConfig(DASHSCOPE)).rejects.toThrow('quota exceeded');
+    await store.saveConfig(VOLCENGINE);
+
+    // The queue waits for the failed write to settle, not to succeed.
+    expect(fake.data.get(PROVIDER_CONFIGS_KEY)).toEqual({ volcengine: VOLCENGINE });
+  });
+
+  it('serializes two contexts through one lock, so a save cannot overlap a forget', async () => {
+    const fake = fakeArea();
+    await new ConfigStore(fake.area).saveConfig(VOLCENGINE);
+
+    const locks = fakeLocks();
+    const restore = withLocks(locks.manager);
+    try {
+      // Two contexts over the same area, sharing no queue.
+      const sidePanel = new ConfigStore(fake.area);
+      const optionsPage = new ConfigStore(fake.area);
+
+      await Promise.all([sidePanel.forgetConfig('volcengine'), optionsPage.saveConfig(DASHSCOPE)]);
+    } finally {
+      restore();
+    }
+
+    expect(fake.data.get(PROVIDER_CONFIGS_KEY)).toEqual({ dashscope: DASHSCOPE });
+    // One lock for the config pair: one lock per key would let the two halves
+    // of the forget interleave with the save.
+    expect(locks.requested).toHaveLength(2);
+    expect(new Set(locks.requested).size).toBe(1);
   });
 });

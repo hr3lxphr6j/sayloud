@@ -72,6 +72,17 @@ export class OffscreenSpeaker implements Speaker {
    * start at the old speed while the UI shows the new one.
    */
   private rate = 1;
+  /** The same, for loudness: a change during synthesis is the newest one. */
+  private volume: number | undefined;
+  /**
+   * Whether the utterance was paused by the engine rather than finished.
+   *
+   * The offscreen document can have word events already on the wire when the
+   * pause arrives, and the engine is a paused session by then: forwarding them
+   * moves a cursor whose session is not playing. Only the `paused` event — the
+   * position the engine resumes from — is still wanted.
+   */
+  private paused = false;
 
   constructor(deps: OffscreenSpeakerDeps) {
     this.manager = deps.manager;
@@ -85,7 +96,9 @@ export class OffscreenSpeaker implements Speaker {
     const id = `sayloud-${++this.sequence}`;
     this.activeId = id;
     this.rate = rate;
-    void this.run(generation, id, text, voice, lang, volume, resumeTimeMs);
+    this.volume = volume;
+    this.paused = false;
+    void this.run(generation, id, text, voice, lang, resumeTimeMs);
   }
 
   /**
@@ -114,12 +127,17 @@ export class OffscreenSpeaker implements Speaker {
    * offscreen document into existence.
    */
   setVolume(volume: number): void {
+    // Stored as well as sent: `run` reads it just before playback starts, so a
+    // change that arrives during synthesis is not undone by the value captured
+    // when `speak` was called.
+    this.volume = volume;
     this.fireAndForget({ type: 'setVolume', volume }, 'change the cloud voice volume');
   }
 
   stop(): void {
     this.generation++;
     this.activeId = null;
+    this.paused = false;
     this.fireAndForget({ type: 'stop' }, 'stop the cloud voice');
   }
 
@@ -138,6 +156,7 @@ export class OffscreenSpeaker implements Speaker {
   pause(): void {
     // A synthesis that is still preparing must never start after this pause.
     this.generation++;
+    this.paused = true;
     this.fireAndForget({ type: 'pause' }, 'pause the cloud voice');
   }
 
@@ -198,7 +217,6 @@ export class OffscreenSpeaker implements Speaker {
     text: string,
     voice: string | undefined,
     lang: string,
-    volume: number | undefined,
     resumeTimeMs: number | undefined
   ): Promise<void> {
     try {
@@ -226,6 +244,9 @@ export class OffscreenSpeaker implements Speaker {
       if (this.stale(generation)) return;
 
       // Same for the volume: the first word is already at the right loudness.
+      // Read here, not from the arguments, so a change made while the sentence
+      // was being synthesized is the one that plays.
+      const volume = this.volume;
       if (volume !== undefined) {
         await this.manager.sendCommand({ type: 'setVolume', volume });
         if (this.stale(generation)) return;
@@ -252,6 +273,9 @@ export class OffscreenSpeaker implements Speaker {
     // late `paused`, which would overwrite the resume position with the old
     // sentence's.
     if (message.id !== this.activeId) return;
+
+    // A paused utterance owes the engine one more thing only: where it stopped.
+    if (this.paused && message.type !== 'paused') return;
 
     switch (message.type) {
       case 'paused':

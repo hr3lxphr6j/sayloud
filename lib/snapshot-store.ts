@@ -4,6 +4,30 @@ import { isRecord } from './records';
 export const SNAPSHOT_KEY = 'sayloud-session';
 export const SNAPSHOT_BACKUP_KEY = 'sayloud-session-backup';
 
+/** Which storages a save has to reach. */
+export interface SaveOptions {
+  /**
+   * Whether this snapshot also belongs in the durable local backup.
+   *
+   * The session area is the fast path: it is in memory, survives a service
+   * worker being recycled, and is what the engine restores from. The local area
+   * is the copy that outlives the browser, and it is only read when the session
+   * copy is gone. A word offset inside the current sentence is worth keeping
+   * there only by accident: a browser restart resumes at a sentence boundary,
+   * while writing every word to disk several times a second is what makes
+   * playback wait on storage. So word progress is session-only, and the
+   * sentence changes, pauses, seeks and stops that mark a position worth
+   * returning to are durable. Defaults to durable, the safe direction.
+   */
+  durable?: boolean;
+}
+
+/** One queued change: what to store, and whether the backup needs it too. */
+interface QueuedSave {
+  snapshot: SessionSnapshot | null;
+  durable: boolean;
+}
+
 /** The slice of `chrome.storage.session` this module needs. */
 export interface SessionStorageArea {
   get(key: string): Promise<Record<string, unknown>>;
@@ -31,29 +55,76 @@ export interface LocalStorageArea {
  * when session storage has no usable snapshot, including after a browser restart.
  */
 export class SnapshotStore {
-  private pendingWrite: Promise<void> = Promise.resolve();
+  /**
+   * The newest snapshot not yet written.
+   *
+   * Latest-wins: while a write is in flight the session moves on, and every
+   * snapshot in between is already out of date by the time it could be written.
+   * Keeping one slot means a burst of word events costs one write with the
+   * newest value, not a queue of writes that playback has to wait behind.
+   */
+  private pending: QueuedSave | undefined;
+  private flushing: Promise<void> | null = null;
+  /** What this instance last put in both areas, to skip writes that change nothing. */
+  private written: QueuedSave | null = null;
+
   constructor(
     private readonly session: SessionStorageArea,
     private readonly local: LocalStorageArea
   ) {}
 
-  async save(snapshot: SessionSnapshot | null): Promise<void> {
-    const write = this.pendingWrite.catch(() => {}).then(() => this.write(snapshot));
-    this.pendingWrite = write;
-    await write;
+  async save(snapshot: SessionSnapshot | null, options: SaveOptions = {}): Promise<void> {
+    const durable = options.durable ?? true;
+    const queued = this.pending;
+    this.pending = {
+      snapshot,
+      // A later save of the same snapshot as durable as an earlier one still
+      // has to reach the backup: the write may not have run yet.
+      durable: queued ? queued.durable || durable : durable,
+    };
+    if (this.flushing) return this.flushing;
+    this.flushing = this.flush();
+    return this.flushing;
   }
 
-  private async write(snapshot: SessionSnapshot | null): Promise<void> {
-    if (snapshot) {
-      // Dual-write: session for speed, local for durability
+  private async flush(): Promise<void> {
+    try {
+      let queued = this.pending;
+      while (queued) {
+        this.pending = undefined;
+        await this.write(queued);
+        queued = this.pending;
+      }
+    } finally {
+      this.flushing = null;
+    }
+  }
+
+  private async write({ snapshot, durable }: QueuedSave): Promise<void> {
+    if (snapshot === null) {
+      if (this.written?.snapshot === null) return;
+      // Clear both storages when session ends.
       await Promise.all([
-        this.session.set({ [SNAPSHOT_KEY]: snapshot }),
-        this.local.set({ [SNAPSHOT_BACKUP_KEY]: snapshot }),
+        this.session.remove(SNAPSHOT_KEY),
+        this.local.remove(SNAPSHOT_BACKUP_KEY),
       ]);
+      this.written = { snapshot: null, durable: true };
       return;
     }
-    // Clear both storages when session ends.
-    await Promise.all([this.session.remove(SNAPSHOT_KEY), this.local.remove(SNAPSHOT_BACKUP_KEY)]);
+
+    const previous = this.written;
+    const unchanged = previous !== null && sameSnapshot(previous.snapshot, snapshot);
+    // Session is skipped only when it already holds this exact snapshot; the
+    // local backup only when it also already has it durably.
+    const needSession = !unchanged;
+    const needLocal = durable && !(unchanged && previous.durable);
+    if (!needSession && !needLocal) return;
+
+    const writes: Promise<void>[] = [];
+    if (needSession) writes.push(this.session.set({ [SNAPSHOT_KEY]: snapshot }));
+    if (needLocal) writes.push(this.local.set({ [SNAPSHOT_BACKUP_KEY]: snapshot }));
+    await Promise.all(writes);
+    this.written = { snapshot, durable: unchanged ? previous.durable || durable : durable };
   }
 
   async load(): Promise<SessionSnapshot | null> {
@@ -68,7 +139,11 @@ export class SnapshotStore {
         snapshot = parseSnapshot(backup[SNAPSHOT_BACKUP_KEY], 'local');
 
         // Restore to session storage for future fast access
-        if (snapshot) await this.session.set({ [SNAPSHOT_KEY]: snapshot });
+        if (snapshot) {
+          await this.session.set({ [SNAPSHOT_KEY]: snapshot });
+          // The areas changed behind `written`'s back; the next save has to run.
+          this.written = null;
+        }
       }
 
       return snapshot;
@@ -167,4 +242,21 @@ function readNumber(value: unknown, fallback: number): number {
 
 function readString(value: unknown, fallback: string): string {
   return typeof value === 'string' ? value : fallback;
+}
+
+/** True when two snapshots would store the same thing. */
+function sameSnapshot(a: SessionSnapshot | null, b: SessionSnapshot | null): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.tabId === b.tabId &&
+    a.docId === b.docId &&
+    a.sentenceCount === b.sentenceCount &&
+    a.charsTotal === b.charsTotal &&
+    a.index === b.index &&
+    a.resumeOffset === b.resumeOffset &&
+    a.voice === b.voice &&
+    a.rate === b.rate &&
+    a.charsRead === b.charsRead &&
+    a.resumeTimeMs === b.resumeTimeMs
+  );
 }

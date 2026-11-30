@@ -587,3 +587,65 @@ fn an_erhua_coda_on_a_diaeresis_final_resolves() {
     assert_eq!(h.plan("驴儿"), ["lür2"]);
     assert_eq!(h.plan("绿叶儿"), ["lü4", "yer4"]);
 }
+
+// ------------------------------------------------- broken input is not a panic
+
+/// The preconditions [`tone_sandhi::plan`] documents, each violated in turn.
+///
+/// None of these can come out of the pipeline, which derives the words and the
+/// readings from the text it passes. But the crate compiles to wasm and a panic
+/// there takes the worker with it, so a caller's bug must cost the sandhi and
+/// not the page. Run this under `cargo test --release` too: the `debug_assert`s
+/// are compiled out there, and a violated precondition then used to reach an
+/// out-of-range index instead of stopping at the assertion.
+#[test]
+fn a_violated_precondition_plans_without_sandhi_instead_of_panicking() {
+    use phonemize::g2p::zh::TaggedWord;
+
+    let Some(h) = harness() else { return };
+
+    // The readings stop at two characters of a four-character text.
+    let short_readings = h.chinese.complete_readings("你好").expect("readings");
+    let two_words = [
+        TaggedWord {
+            length: 2,
+            tag: "n",
+        },
+        TaggedWord {
+            length: 2,
+            tag: "n",
+        },
+    ];
+    let plan = tone_sandhi::plan("你好世界", &two_words, &short_readings, &h.segmenter);
+    // 你好 on its own sandhis to ni2; the fallback is the reading unchanged,
+    // which is what says this took the safe path and not the rules.
+    assert_eq!(plan.syllables, ["ni3", "hao3"]);
+    assert_eq!(plan.word_char_lengths, [1, 1]);
+    assert_eq!(plan.word_syllable_lengths, [1, 1]);
+
+    // A word of no characters: every rule reads a word's last character as
+    // `length - 1`.
+    let readings = h.chinese.complete_readings("你好").expect("readings");
+    let empty_word = [
+        TaggedWord {
+            length: 0,
+            tag: "n",
+        },
+        TaggedWord {
+            length: 2,
+            tag: "n",
+        },
+    ];
+    let plan = tone_sandhi::plan("你好", &empty_word, &readings, &h.segmenter);
+    assert_eq!(plan.syllables, ["ni3", "hao3"]);
+
+    // Words that stop short of the text: the rules would plan two syllables for
+    // a four-character run and the pipeline would drop the rest silently.
+    let readings = h.chinese.complete_readings("你好世界").expect("readings");
+    let one_word = [TaggedWord {
+        length: 2,
+        tag: "n",
+    }];
+    let plan = tone_sandhi::plan("你好世界", &one_word, &readings, &h.segmenter);
+    assert_eq!(plan.syllables, ["ni3", "hao3", "shi4", "jie4"]);
+}

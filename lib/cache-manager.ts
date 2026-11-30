@@ -147,6 +147,20 @@ export class L2Cache {
    * keeps the byte total exact without reading the old record back.
    */
   private readonly keys = new Set<string>();
+  /**
+   * The tail of the queue every mutation runs behind.
+   *
+   * IndexedDB serialises two transactions that touch the same store, but the
+   * counters live in this object: two prunes that both read `bytes` before
+   * either has committed evict the same oldest record twice and subtract it
+   * twice. Running the mutations one at a time is what makes a read-modify-write
+   * of the counters atomic — and it is also what keeps a deletion's bookkeeping
+   * from running before the transaction that performs it commits.
+   *
+   * `get()` is queued with them because a hit writes its timestamp back; nothing
+   * that only reads (the synchronous `counters()`) waits for the queue.
+   */
+  private queue: Promise<void> = Promise.resolve();
 
   constructor(options: L2CacheOptions = {}) {
     this.factory = options.factory ?? globalThis.indexedDB;
@@ -178,66 +192,84 @@ export class L2Cache {
   }
 
   private async openAndMeasure(): Promise<void> {
-    this.db = await this.open();
-    this.seed(await this.measure());
-    // A store nobody has opened for a month is a store nobody is reading; the
-    // sweep happens here rather than on a timer because an offscreen document
-    // does not live long enough to own one.
-    await this.expire(EXPIRED_ENTRY_AGE_MS);
+    const db = await this.open();
+    try {
+      this.seed(await this.measure(db));
+      // A store nobody has opened for a month is a store nobody is reading; the
+      // sweep happens here rather than on a timer because an offscreen document
+      // does not live long enough to own one.
+      await this.expireIn(db, EXPIRED_ENTRY_AGE_MS);
+      // Published last: `this.db` is what every other operation reads to mean
+      // "open and counted", and a connection published while the measurement
+      // is still running would let a read or a write run against counters that
+      // are about to be overwritten by it.
+      this.db = db;
+    } catch (error) {
+      // A connection that never finished opening is not left behind either:
+      // its counters were not seeded, so the next caller has to start over
+      // rather than trust them.
+      this.seed({ bytes: 0, keys: [] });
+      db.close();
+      throw error;
+    }
   }
 
   async get(key: string): Promise<SynthesisResult | undefined> {
-    const db = await this.ready();
-    const tx = db.transaction(STORE, 'readwrite');
-    const done = transactionDone(tx);
-    const store = tx.objectStore(STORE);
-    const entry = await request<L2Entry | undefined>(store.get(key));
-    const result = toResult(entry);
+    return this.serial(async () => {
+      const db = await this.ready();
+      const entry = await this.read(db, key);
+      const result = toResult(entry);
+      if (!result || !entry) return undefined;
 
-    // A hit is the entry being used, and `prune()` evicts by last use, so the
-    // timestamp is refreshed here. The record is already in hand, so this is
-    // one write rather than a second read; a malformed one is left alone.
-    if (result && entry) {
-      entry.timestamp = Date.now();
-      await request(store.put(entry));
-    }
-
-    await done;
-    return result;
+      // A hit is the entry being used, and `prune()` evicts by last use, so the
+      // timestamp is refreshed. Only the timestamp, and only best effort: the
+      // record is already in hand, and a read must not fail because the store
+      // would not take the freshness mark.
+      await this.touch(db, entry);
+      return result;
+    });
   }
 
   async put(key: string, result: SynthesisResult): Promise<void> {
-    const db = await this.ready();
-    const entry: L2Entry = {
-      key,
-      audio: result.audio,
-      mime: result.mime,
-      durationMs: result.durationMs,
-      timestamp: Date.now(),
-    };
-    if (result.timings) entry.timings = result.timings;
+    await this.serial(async () => {
+      // A sentence bigger than the whole budget is not worth evicting everything
+      // else for — it would be evicted again by the next put — so it is refused
+      // here for the same reason `L1Cache.put` refuses it.
+      if (result.audio.byteLength > this.maxBytes) return;
 
-    const tx = db.transaction(STORE, 'readwrite');
-    const done = transactionDone(tx);
-    await request(tx.objectStore(STORE).put(entry));
-    await done;
+      const db = await this.ready();
+      const entry: L2Entry = {
+        key,
+        audio: result.audio,
+        mime: result.mime,
+        durationMs: result.durationMs,
+        timestamp: Date.now(),
+      };
+      if (result.timings) entry.timings = result.timings;
 
-    if (!this.keys.has(key)) {
-      this.keys.add(key);
-      this.bytes += result.audio.byteLength;
-    }
-    await this.prune();
+      await this.write(db, entry);
+
+      // The counters move only once the record is committed: a transaction that
+      // aborted has to leave `bytes` describing what is really on disk.
+      if (!this.keys.has(key)) {
+        this.keys.add(key);
+        this.bytes += result.audio.byteLength;
+      }
+      await this.pruneIn(db);
+    });
   }
 
   async clear(): Promise<void> {
-    const db = await this.ready();
-    const tx = db.transaction(STORE, 'readwrite');
-    const done = transactionDone(tx);
-    await request(tx.objectStore(STORE).clear());
-    await done;
+    await this.serial(async () => {
+      const db = await this.ready();
+      const tx = db.transaction(STORE, 'readwrite');
+      const done = transactionDone(tx);
+      await request(tx.objectStore(STORE).clear());
+      await done;
 
-    this.bytes = 0;
-    this.keys.clear();
+      this.bytes = 0;
+      this.keys.clear();
+    });
   }
 
   /**
@@ -249,8 +281,10 @@ export class L2Cache {
    */
   async setMaxBytes(bytes: number): Promise<void> {
     if (!Number.isFinite(bytes) || bytes <= 0) return;
-    this.maxBytes = bytes;
-    await this.prune();
+    await this.serial(async () => {
+      this.maxBytes = bytes;
+      await this.pruneIn(await this.ready());
+    });
   }
 
   /**
@@ -264,9 +298,11 @@ export class L2Cache {
    * are already gone.
    */
   async usage(): Promise<{ bytes: number; entries: number }> {
-    const measured = await this.measure();
-    this.seed(measured);
-    return { bytes: measured.bytes, entries: this.keys.size };
+    return this.serial(async () => {
+      const measured = await this.measure(await this.ready());
+      this.seed(measured);
+      return { bytes: measured.bytes, entries: this.keys.size };
+    });
   }
 
   /**
@@ -290,12 +326,9 @@ export class L2Cache {
    * writes one.
    */
   async expire(olderThanMs: number): Promise<void> {
-    const cutoff = Date.now() - olderThanMs;
-    const db = await this.ready();
-    const tx = db.transaction(STORE, 'readwrite');
-    const done = transactionDone(tx);
-    await this.deleteOldestWhile(tx, (value) => timestampOf(value) >= cutoff);
-    await done;
+    await this.serial(async () => {
+      await this.expireIn(await this.ready(), olderThanMs);
+    });
   }
 
   /** Close the connection; the offscreen document calls this as it unloads. */
@@ -304,12 +337,83 @@ export class L2Cache {
     this.db = null;
   }
 
-  /** The database, opened on first use. */
+  /** The database, opened and counted. */
   private async ready(): Promise<IDBDatabase> {
     if (!this.db) await this.init();
     const db = this.db;
     if (!db) throw new Error('the audio cache could not be opened');
     return db;
+  }
+
+  /**
+   * Run `task` after every mutation queued before it.
+   *
+   * The chain survives a rejected task — one failed write must not leave the
+   * cache unable to run the next — while the caller still sees its own failure.
+   */
+  private serial<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  /** Read one record, without taking a write lock for a read. */
+  private async read(db: IDBDatabase, key: string): Promise<L2Entry | undefined> {
+    const tx = db.transaction(STORE, 'readonly');
+    const done = transactionDone(tx);
+    const entry = await request<L2Entry | undefined>(tx.objectStore(STORE).get(key));
+    await done;
+    return entry;
+  }
+
+  /**
+   * Refresh the timestamp of an entry that was just read.
+   *
+   * A transaction of its own, and best effort: the read has already succeeded,
+   * and a store that will not take the write only makes the entry look older
+   * than it is. Another connection can delete the record in between; writing it
+   * back is harmless — it is the same bytes under the same key, and the next
+   * `usage()` measures what is really there.
+   */
+  private async touch(db: IDBDatabase, entry: L2Entry): Promise<void> {
+    try {
+      const tx = db.transaction(STORE, 'readwrite');
+      const done = transactionDone(tx);
+      entry.timestamp = Date.now();
+      tx.objectStore(STORE).put(entry);
+      await done;
+    } catch (error) {
+      console.warn('[SayLoud] cannot refresh a cached entry', error);
+    }
+  }
+
+  /**
+   * Write one record, making room for it if the browser refuses it.
+   *
+   * The budget this cache keeps is not the size the browser is willing to
+   * store, so a write can be refused for space while the store is still under
+   * `maxBytes`. Evicting from the cold end and trying once more is the only
+   * recovery IndexedDB offers; a second refusal is reported, because retrying
+   * into the same wall is not.
+   */
+  private async write(db: IDBDatabase, entry: L2Entry): Promise<void> {
+    try {
+      await this.writeIn(db, entry);
+    } catch (error) {
+      if (!isQuotaError(error)) throw error;
+      await this.evict(db, entry.audio.byteLength);
+      await this.writeIn(db, entry);
+    }
+  }
+
+  private async writeIn(db: IDBDatabase, entry: L2Entry): Promise<void> {
+    const tx = db.transaction(STORE, 'readwrite');
+    const done = transactionDone(tx);
+    await request(tx.objectStore(STORE).put(entry));
+    await done;
   }
 
   private open(): Promise<IDBDatabase> {
@@ -320,7 +424,17 @@ export class L2Cache {
         const store = open.result.createObjectStore(STORE, { keyPath: 'key' });
         store.createIndex(TIMESTAMP_INDEX, 'timestamp');
       };
-      open.onsuccess = () => resolve(open.result);
+      open.onsuccess = () => {
+        const db = open.result;
+        // Another document wants to upgrade or delete the store: this
+        // connection has to let go, or that one blocks until this document
+        // dies.
+        db.onversionchange = () => {
+          db.close();
+          if (this.db === db) this.db = null;
+        };
+        resolve(db);
+      };
       open.onerror = () => reject(open.error ?? new Error('the audio cache could not be opened'));
       open.onblocked = () =>
         reject(new Error('the audio cache is blocked by another open document'));
@@ -335,8 +449,7 @@ export class L2Cache {
   }
 
   /** Every stored key and the total size, for the in-memory counters. */
-  private async measure(): Promise<{ bytes: number; keys: string[] }> {
-    const db = await this.ready();
+  private async measure(db: IDBDatabase): Promise<{ bytes: number; keys: string[] }> {
     const tx = db.transaction(STORE, 'readonly');
     const done = transactionDone(tx);
     const cursor = tx.objectStore(STORE).openCursor();
@@ -363,14 +476,45 @@ export class L2Cache {
   }
 
   /** Drop the oldest entries until the store fits its budget again. */
-  private async prune(): Promise<void> {
+  private async pruneIn(db: IDBDatabase): Promise<void> {
     if (this.bytes <= this.maxBytes) return;
 
-    const db = await this.ready();
     const tx = db.transaction(STORE, 'readwrite');
     const done = transactionDone(tx);
-    await this.deleteOldestWhile(tx, () => this.bytes <= this.maxBytes);
+    const evicted = await this.deleteOldestWhile(
+      tx,
+      // The bytes freed so far are not subtracted yet — they are only really
+      // gone once the transaction commits — so the running total is offset by
+      // them for the length of the scan.
+      (_value, freed) => this.bytes - freed <= this.maxBytes
+    );
     await done;
+    this.forget(evicted);
+  }
+
+  /** Drop the entries last touched more than `olderThanMs` ago. */
+  private async expireIn(db: IDBDatabase, olderThanMs: number): Promise<void> {
+    const cutoff = Date.now() - olderThanMs;
+    const tx = db.transaction(STORE, 'readwrite');
+    const done = transactionDone(tx);
+    const evicted = await this.deleteOldestWhile(tx, (value) => timestampOf(value) >= cutoff);
+    await done;
+    this.forget(evicted);
+  }
+
+  /** Drop the coldest entries until at least `size` bytes have been freed. */
+  private async evict(db: IDBDatabase, size: number): Promise<void> {
+    const tx = db.transaction(STORE, 'readwrite');
+    const done = transactionDone(tx);
+    const evicted = await this.deleteOldestWhile(tx, (_value, freed) => freed >= size);
+    await done;
+    this.forget(evicted);
+  }
+
+  /** Apply the counters for rows an eviction committed. */
+  private forget(evicted: { bytes: number; keys: string[] }): void {
+    this.bytes -= evicted.bytes;
+    for (const key of evicted.keys) this.keys.delete(key);
   }
 
   /**
@@ -380,29 +524,38 @@ export class L2Cache {
    * same bookkeeping, and differ only in when to stop — a cut-off age for
    * `expire()`, the size budget for `prune()` — so only that lives with the
    * caller. `stop` is asked before every row, including the first, which is what
-   * makes an entry that is already recent enough end the scan where it stands.
+   * makes an entry that is already recent enough end the scan where it stands;
+   * it is also told how many bytes the scan has already deleted, so a budget
+   * check can count them before they are committed.
+   *
+   * Nothing is subtracted from the counters here: a deletion is only real once
+   * the transaction that made it commits, and a transaction can abort. The rows
+   * are returned for the caller to apply afterwards.
    */
   private async deleteOldestWhile(
     tx: IDBTransaction,
-    stop: (value: unknown) => boolean
-  ): Promise<void> {
+    stop: (value: unknown, freedBytes: number) => boolean
+  ): Promise<{ bytes: number; keys: string[] }> {
     const cursor = tx.objectStore(STORE).index(TIMESTAMP_INDEX).openCursor();
+    const evicted = { bytes: 0, keys: [] as string[] };
 
     await new Promise<void>((resolve, reject) => {
       cursor.onsuccess = () => {
         const row = cursor.result;
-        if (!row || stop(row.value)) {
+        if (!row || stop(row.value, evicted.bytes)) {
           resolve();
           return;
         }
-        this.bytes -= storedBytes(row.value);
+        evicted.bytes += storedBytes(row.value);
         const key = storedKey(row.value);
-        if (key !== null) this.keys.delete(key);
+        if (key !== null) evicted.keys.push(key);
         row.delete();
         row.continue();
       };
       cursor.onerror = () => reject(cursor.error ?? new Error('the audio cache is unreadable'));
     });
+
+    return evicted;
   }
 }
 
@@ -615,6 +768,20 @@ function toTimings(value: unknown): WordTiming[] {
 
 function isNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * Whether a write was refused for space.
+ *
+ * IndexedDB names the failure rather than giving it a type a caller can catch by
+ * class: Chrome reports `QuotaExceededError`, Firefox the older name, and either
+ * can arrive through `request.error` or `transaction.error` depending on where
+ * the eviction landed.
+ */
+function isQuotaError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const name = (error as { name?: unknown }).name;
+  return name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED';
 }
 
 function storedBytes(value: unknown): number {

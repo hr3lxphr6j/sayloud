@@ -394,6 +394,10 @@ pub fn collapse_whitespace_with_map(text: &str) -> (String, Vec<Option<usize>>, 
     let mut out = String::with_capacity(text.len());
     let mut remap: Vec<Option<usize>> = Vec::with_capacity(text.chars().count());
     let mut in_space = false;
+    // The collapsed length, maintained as the string is built. Asking `out` for
+    // its character count on every character is quadratic in the text and this is
+    // the only number the loop needs.
+    let mut length = 0usize;
 
     for ch in text.chars() {
         if is_js_whitespace(ch) {
@@ -401,15 +405,16 @@ pub fn collapse_whitespace_with_map(text: &str) -> (String, Vec<Option<usize>>, 
             remap.push(None);
             continue;
         }
-        if in_space && !out.is_empty() {
+        if in_space && length > 0 {
             out.push(' ');
+            length += 1;
         }
         in_space = false;
-        remap.push(Some(out.chars().count()));
+        remap.push(Some(length));
         out.push(ch);
+        length += 1;
     }
 
-    let length = out.chars().count();
     (out, remap, length)
 }
 
@@ -451,5 +456,76 @@ mod tests {
         let input = "、|，|。|．|！|：|；|？|«|»|《|》|「|」|【|】|（|）";
         let expected = ", |. |. |. |! |: |; |? | \"|\" | \"|\" | \"|\" | \"|\" | (|)";
         assert_eq!(normalize_punctuation(input), expected);
+    }
+
+    /// The definition of a collapse, written the way the map's own length used
+    /// to be obtained: by counting the result on every character.
+    ///
+    /// [`collapse_whitespace_with_map`] now keeps that count incrementally, and
+    /// this is what pins the two to the same answer. It is quadratic, so only
+    /// the small inputs go through it.
+    fn collapse_counting_the_result_each_time(text: &str) -> (String, Vec<Option<usize>>, usize) {
+        let mut out = String::new();
+        let mut remap = Vec::new();
+        let mut in_space = false;
+        for ch in text.chars() {
+            if is_js_whitespace(ch) {
+                in_space = true;
+                remap.push(None);
+                continue;
+            }
+            if in_space && !out.is_empty() {
+                out.push(' ');
+            }
+            in_space = false;
+            remap.push(Some(out.chars().count()));
+            out.push(ch);
+        }
+        let length = out.chars().count();
+        (out, remap, length)
+    }
+
+    #[test]
+    fn the_collapse_map_agrees_with_counting_the_result_each_time() {
+        for text in [
+            "",
+            " ",
+            "   leading and trailing   ",
+            "one  two\t\nthree",
+            "中\u{3000}文\u{feff}字",
+            "a\u{0b}\u{0c}b\u{a0}c",
+            "no whitespace at all",
+            "\u{2000}\u{2001}\u{2002}\u{2028}\u{2029}",
+        ] {
+            assert_eq!(
+                collapse_whitespace_with_map(text),
+                collapse_counting_the_result_each_time(text),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_collapse_maps_every_character() {
+        // 20,000 characters and half of them whitespace: the quadratic version
+        // counts the whole prefix on each of them, and this pins the map the
+        // incremental count produces on a paragraph-sized input.
+        let text = "a ".repeat(10_000);
+        let (collapsed, remap, length) = collapse_whitespace_with_map(&text);
+
+        assert_eq!(length, 19_999);
+        assert_eq!(collapsed.chars().count(), length);
+        assert_eq!(collapsed, format!("a{}", " a".repeat(9_999)));
+        assert_eq!(remap.len(), 20_000);
+        for (at, mapped) in remap.iter().enumerate() {
+            // The `a` at every even input index survives at the same output
+            // index; every space collapses away or becomes the one between two
+            // `a`s, and maps to nothing.
+            if at % 2 == 0 {
+                assert_eq!(*mapped, Some(at), "input character {at}");
+            } else {
+                assert_eq!(*mapped, None, "input character {at}");
+            }
+        }
     }
 }

@@ -67,6 +67,97 @@ function failingFactory(mode: 'error' | 'blocked'): IDBFactory {
 }
 
 /**
+ * The real factory with one of a full disk's failures injected.
+ *
+ * Nothing in fake-indexeddb simulates a store that cannot grow, or one that
+ * cannot be read, and the recovery paths are only reachable by refusing a
+ * request the way a browser does. `refusePuts` counts writes that fail with
+ * `QuotaExceededError`; `measureUnreadable` makes every read-only transaction
+ * fail, which is the only way to leave `init()` half done.
+ *
+ * The returned `state` is shared with every connection the factory opens, so a
+ * test can also arm a failure after seeding a record.
+ */
+function brokenFactory(
+  inner: IDBFactory,
+  options: { refusePuts?: number; measureUnreadable?: boolean } = {}
+): { factory: IDBFactory; state: { puts: number } } {
+  const state = { puts: options.refusePuts ?? 0 };
+
+  const objectStore = (store: IDBObjectStore): IDBObjectStore =>
+    new Proxy(store, {
+      get(target, key) {
+        if (key === 'put') {
+          return (value: unknown, keyPath?: IDBValidKey): IDBRequest => {
+            if (state.puts > 0) {
+              state.puts--;
+              // A refusal happens instead of the write, never alongside it.
+              throw quotaError();
+            }
+            return target.put(value, keyPath);
+          };
+        }
+        return member(target, key);
+      },
+    });
+
+  const transaction = (tx: IDBTransaction): IDBTransaction =>
+    new Proxy(tx, {
+      get(target, key) {
+        if (key === 'objectStore') {
+          return (name: string): IDBObjectStore => objectStore(target.objectStore(name));
+        }
+        return member(target, key);
+      },
+    });
+
+  const database = (db: IDBDatabase): IDBDatabase =>
+    new Proxy(db, {
+      get(target, key) {
+        if (key === 'transaction') {
+          return (names: string | string[], mode?: IDBTransactionMode): IDBTransaction => {
+            if (options.measureUnreadable && mode === 'readonly') {
+              throw new Error('the store is unreadable');
+            }
+            return transaction(target.transaction(names, mode));
+          };
+        }
+        return member(target, key);
+      },
+    });
+
+  return {
+    state,
+    factory: {
+      open: (name: string, version?: number): IDBOpenDBRequest =>
+        new Proxy(inner.open(name, version), {
+          get(target, key) {
+            if (key !== 'result') return member(target, key);
+            const opened = member(target, key) as IDBDatabase | null;
+            return opened ? database(opened) : opened;
+          },
+          set(target, key, value) {
+            return Reflect.set(target, key, value);
+          },
+        }),
+    } as unknown as IDBFactory,
+  };
+}
+
+/** A property of an IndexedDB object, with its methods bound to the real one. */
+function member(target: object, key: string | symbol): unknown {
+  const value = Reflect.get(target, key, target);
+  return typeof value === 'function' ? value.bind(target) : value;
+}
+
+/** The error IndexedDB refuses a write for space with. */
+function quotaError(): Error {
+  const error = new Error('the disk is full');
+  error.name = 'QuotaExceededError';
+  return error;
+}
+
+/**
  * Write a record around the cache's API.
  *
  * A half-migrated database, or one written by an older version, is the only
@@ -288,6 +379,114 @@ describe('L2Cache', () => {
 
     expect(open).toHaveBeenCalledTimes(1);
     expect((await cache.get('a'))?.audio.byteLength).toBe(8);
+  });
+
+  it('does not keep a connection whose measurement failed', async () => {
+    const inner = memoryFactory();
+    const open = vi.spyOn(inner, 'open');
+    const { factory } = brokenFactory(inner, { measureUnreadable: true });
+    const cache = new L2Cache({ factory, dbName: 'test-cache' });
+
+    await expect(cache.init()).rejects.toThrow('the store is unreadable');
+    // The half-opened connection was let go of rather than published, so the
+    // next call starts over instead of reading through counters that were
+    // never seeded.
+    await expect(cache.init()).rejects.toThrow('the store is unreadable');
+
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses a record that could never fit', async () => {
+    const clock = { now: 1_000 };
+    vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    const small = new L2Cache({ factory: memoryFactory(), dbName: 'test-cache', maxBytes: 10 });
+
+    await small.put('kept', result(6));
+    clock.now += 1_000;
+    await small.put('big', result(64));
+
+    // Mirroring L1: evicting everything else to hold one sentence that the next
+    // put would evict again is not a cache. The entry already there survives.
+    expect(await small.get('big')).toBeUndefined();
+    expect(await small.get('kept')).toBeDefined();
+    expect(small.size).toBe(6);
+    expect(small.entryCount).toBe(1);
+  });
+
+  it('keeps the counters equal to what is on disk when writes overlap', async () => {
+    const cache = new L2Cache({
+      factory: memoryFactory(),
+      dbName: 'test-cache',
+      maxBytes: 20,
+    });
+
+    await Promise.all([
+      cache.put('a', result(8)),
+      cache.put('b', result(8)),
+      cache.put('c', result(8)),
+      cache.expire(DAY),
+    ]);
+
+    // Whatever order they ran in, the counters describe the store: no entry was
+    // subtracted twice, and none was left uncounted.
+    expect(cache.size).toBe(16);
+    expect(cache.entryCount).toBe(2);
+    expect(await cache.usage()).toEqual({ bytes: 16, entries: 2 });
+  });
+
+  it('evicts the coldest entries and writes again when the disk is full', async () => {
+    const inner = memoryFactory();
+    const seed = new L2Cache({ factory: inner, dbName: 'test-cache', maxBytes: 100 });
+    await seed.put('cold', result(8));
+    seed.close();
+
+    // The budget is not the size the browser is willing to store: this write is
+    // refused for space while the store is well under `maxBytes`.
+    const { factory, state } = brokenFactory(inner, { refusePuts: 1 });
+    const cache = new L2Cache({ factory, dbName: 'test-cache', maxBytes: 100 });
+
+    await cache.put('warm', result(8));
+
+    expect(state.puts).toBe(0);
+    expect((await cache.get('warm'))?.audio.byteLength).toBe(8);
+    // Room was made by dropping the coldest entry, not the sentence just spoken.
+    expect(await cache.get('cold')).toBeUndefined();
+    expect(cache.entryCount).toBe(1);
+    expect(cache.size).toBe(8);
+  });
+
+  it('returns a record even when its freshness cannot be written', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { factory, state } = brokenFactory(memoryFactory());
+    const cache = new L2Cache({ factory, dbName: 'test-cache' });
+    await cache.put('a', result(8));
+
+    // The read is a read; only the timestamp it would refresh is lost.
+    state.puts = 1;
+
+    expect((await cache.get('a'))?.audio.byteLength).toBe(8);
+    expect(state.puts).toBe(0);
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it('lets another document upgrade the store', async () => {
+    const factory = memoryFactory();
+    const cache = new L2Cache({ factory, dbName: 'test-cache' });
+    await cache.put('a', result(8));
+
+    // A newer version only opens once every older connection has let go; a
+    // connection that holds on blocks it for as long as this document lives.
+    const upgrade = new Promise<void>((resolve, reject) => {
+      const open = factory.open('test-cache', 2);
+      open.onupgradeneeded = () => {};
+      open.onsuccess = () => {
+        open.result.close();
+        resolve();
+      };
+      open.onblocked = () => reject(new Error('the upgrade is blocked'));
+    });
+
+    await upgrade;
   });
 
   it('reports a database that cannot be opened', async () => {

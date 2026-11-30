@@ -107,6 +107,64 @@ describe('SnapshotStore', () => {
     expect(fakeLocal.data.get(SNAPSHOT_BACKUP_KEY)).toEqual(SNAPSHOT);
   });
 
+  it('keeps only the newest snapshot while a write is in flight', async () => {
+    const written: unknown[] = [];
+    const set = fakeSession.area.set.bind(fakeSession.area);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let first = true;
+    vi.spyOn(fakeSession.area, 'set').mockImplementation(async (items) => {
+      written.push(items[SNAPSHOT_KEY]);
+      if (first) {
+        first = false;
+        await gate;
+      }
+      await set(items);
+    });
+
+    const saving = store.save(SNAPSHOT);
+    const second = store.save({ ...SNAPSHOT, resumeOffset: 5 });
+    const third = store.save({ ...SNAPSHOT, resumeOffset: 6 });
+    release();
+    await Promise.all([saving, second, third]);
+
+    // The write that was already out cannot be recalled; the ones that queued
+    // behind it collapse into the newest. Writing each one in turn is what made
+    // playback compete with storage on every word.
+    expect(written).toHaveLength(2);
+    expect(fakeSession.data.get(SNAPSHOT_KEY)).toMatchObject({ resumeOffset: 6 });
+  });
+
+  it('writes the local backup only when the snapshot is durable', async () => {
+    const word = { ...SNAPSHOT, resumeOffset: 5 };
+    await store.save(word, { durable: false });
+
+    expect(fakeSession.data.get(SNAPSHOT_KEY)).toEqual(word);
+    expect(fakeLocal.data.has(SNAPSHOT_BACKUP_KEY)).toBe(false);
+  });
+
+  it('catches the durable backup up when a word-only snapshot becomes durable', async () => {
+    const word = { ...SNAPSHOT, resumeOffset: 5 };
+    await store.save(word, { durable: false });
+    await store.save(word);
+
+    // Same snapshot, but this time it has to survive a browser restart too.
+    expect(fakeLocal.data.get(SNAPSHOT_BACKUP_KEY)).toEqual(word);
+  });
+
+  it('does not rewrite a snapshot that is already stored', async () => {
+    await store.save(SNAPSHOT);
+    const sessionSet = vi.spyOn(fakeSession.area, 'set');
+    const localSet = vi.spyOn(fakeLocal.area, 'set');
+
+    await store.save(SNAPSHOT);
+
+    expect(sessionSet).not.toHaveBeenCalled();
+    expect(localSet).not.toHaveBeenCalled();
+  });
+
   it('falls back to local storage when session is empty', async () => {
     // Simulate session storage being cleared (service worker restart)
     fakeLocal.data.set(SNAPSHOT_BACKUP_KEY, SNAPSHOT);

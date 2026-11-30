@@ -28,15 +28,97 @@ export const SELECTED_VOICES_KEY = `${NAMESPACE}selected-voices`;
 export const VOICE_NAMES_KEY = `${NAMESPACE}voice-names`;
 
 /**
+ * The Web Lock guarding writes to the config pair.
+ *
+ * One lock for both keys: `forgetConfig` writes them together, so a lock per
+ * key would let the two halves of a forget interleave with another context's
+ * save and leave a config the user deleted active again.
+ */
+const CONFIG_LOCK = `${NAMESPACE}lock:config`;
+
+/**
  * The slice of `chrome.storage.local` this module needs.
  *
  * A narrow interface rather than `typeof chrome.storage.local`, so tests can
- * pass a plain object and the module stays free of browser globals — the same
- * reason `SnapshotStore` takes `SessionStorageArea`.
+ * pass a plain object and the store stays callable without browser globals —
+ * the same reason `SnapshotStore` takes `SessionStorageArea`.
  */
 export interface LocalStorageArea {
   get(keys: string | string[]): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
+}
+
+/** A write that reads a key, merges a change, and stores the result. */
+export type WriteTask<T> = () => Promise<T>;
+
+/** Queues `task` behind every task already running through the same queue. */
+export type WriteQueue = <T>(task: WriteTask<T>) => Promise<T>;
+
+/**
+ * Creates a queue that runs one write at a time.
+ *
+ * The queue orders the writes of *one* store instance, which lives in one
+ * JavaScript context: a slider dragged faster than storage answers must not
+ * let an older read overwrite a newer write. It is also the only ordering left
+ * where Web Locks are missing (unit tests run in `happy-dom`, which defines
+ * `navigator.locks` without `request`), which is what `withStorageLock` falls
+ * back to.
+ *
+ * A task that rejects does not stall the queue: the next task waits for the
+ * previous one to *settle*, and the rejection reaches that task's own caller.
+ */
+export function createWriteQueue(): WriteQueue {
+  let tail: Promise<unknown> = Promise.resolve();
+
+  return <T>(task: WriteTask<T>): Promise<T> => {
+    const result = tail.then(task, task);
+    tail = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  };
+}
+
+/** The part of `navigator.locks` a store uses. */
+interface WebLocks {
+  request<T>(name: string, callback: () => Promise<T>): Promise<T>;
+}
+
+/**
+ * The browser's Web Locks manager, or null where there is none.
+ *
+ * Web Locks are per origin and shared by the service worker and every extension
+ * page, which is what a write any of them can make needs: two contexts that
+ * read the same key before either writes lose one of the two changes, and the
+ * lock is what makes the second read wait for the first write.
+ *
+ * The shape is checked rather than the property: `happy-dom` gives `navigator`
+ * a `locks` object with no `request`, and the stores have to keep working
+ * through the instance queue alone where the API is absent.
+ */
+function webLocks(): WebLocks | null {
+  if (typeof navigator === 'undefined') return null;
+  const locks = (navigator as unknown as { locks?: Partial<WebLocks> }).locks;
+  return typeof locks?.request === 'function' ? (locks as WebLocks) : null;
+}
+
+/**
+ * Runs `task` while holding the Web Lock named `name`.
+ *
+ * Without a lock manager the task runs unguarded: writes from this context are
+ * still ordered by the instance queue, and writes from another context were
+ * never ordered at all.
+ *
+ * A content script sees the page's `navigator`, so the lock it takes belongs to
+ * the page's origin rather than the extension's: it orders that context against
+ * the page, not against the side panel. That is no worse than before — a write
+ * from the side panel at the same instant can still overwrite it — and the
+ * instance queue keeps the reader's own writes in order.
+ */
+export function withStorageLock<T>(name: string, task: () => Promise<T>): Promise<T> {
+  const locks = webLocks();
+  return locks ? locks.request(name, task) : task();
 }
 
 /** Saved configs by provider; the browser voice has nothing to save. */
@@ -45,8 +127,18 @@ export type SavedConfigs = Partial<Record<ProviderId, ProviderConfig>>;
 /** Voices the user picked from a list, provider → voice id → the listed name. */
 export type VoiceNames = Record<string, Record<string, string>>;
 
-/** The provider configuration and the voice chosen for each provider. */
+/**
+ * The provider configuration and the voice chosen for each provider.
+ *
+ * Every write here is a read-modify-write of a key another context also writes
+ * (the side panel and the options page are both live), so each one runs through
+ * `writes` — this context, in order — and `withStorageLock` — every context,
+ * through Web Locks.
+ */
 export class ConfigStore {
+  /** This context's writes, one at a time; see `createWriteQueue`. */
+  private readonly writes = createWriteQueue();
+
   constructor(private readonly area: LocalStorageArea) {}
 
   /** The active config, or null when none is saved or the saved one is unusable. */
@@ -65,9 +157,13 @@ export class ConfigStore {
    * provider the user is not reading with cannot change what they hear.
    */
   async saveConfig(config: ProviderConfig): Promise<void> {
-    const saved = await this.getSavedConfigs();
-    if (config.provider !== 'browser') saved[config.provider] = config;
-    await this.area.set({ [PROVIDER_CONFIGS_KEY]: saved });
+    return this.writes(() =>
+      withStorageLock(CONFIG_LOCK, async () => {
+        const saved = await this.getSavedConfigs();
+        if (config.provider !== 'browser') saved[config.provider] = config;
+        await this.area.set({ [PROVIDER_CONFIGS_KEY]: saved });
+      })
+    );
   }
 
   /**
@@ -78,16 +174,20 @@ export class ConfigStore {
    * and inventing an empty one for the others would only fail later, mid-read.
    */
   async setActiveConfig(provider: ProviderId): Promise<boolean> {
-    if (provider === 'browser') {
-      await this.area.set({ [CONFIG_KEY]: { provider: 'browser' } });
-      return true;
-    }
+    return this.writes(() =>
+      withStorageLock(CONFIG_LOCK, async () => {
+        if (provider === 'browser') {
+          await this.area.set({ [CONFIG_KEY]: { provider: 'browser' } });
+          return true;
+        }
 
-    const config = (await this.getSavedConfigs())[provider];
-    if (!config) return false;
+        const config = (await this.getSavedConfigs())[provider];
+        if (!config) return false;
 
-    await this.area.set({ [CONFIG_KEY]: config });
-    return true;
+        await this.area.set({ [CONFIG_KEY]: config });
+        return true;
+      })
+    );
   }
 
   /**
@@ -125,13 +225,17 @@ export class ConfigStore {
    * whose key the user just deleted must not keep being used.
    */
   async forgetConfig(provider: ProviderId): Promise<void> {
-    const saved = await this.getSavedConfigs();
-    delete saved[provider];
+    return this.writes(() =>
+      withStorageLock(CONFIG_LOCK, async () => {
+        const saved = await this.getSavedConfigs();
+        delete saved[provider];
 
-    const items: Record<string, unknown> = { [PROVIDER_CONFIGS_KEY]: saved };
-    const active = await this.getConfig();
-    if (active?.provider === provider) items[CONFIG_KEY] = { provider: 'browser' };
-    await this.area.set(items);
+        const items: Record<string, unknown> = { [PROVIDER_CONFIGS_KEY]: saved };
+        const active = await this.getConfig();
+        if (active?.provider === provider) items[CONFIG_KEY] = { provider: 'browser' };
+        await this.area.set(items);
+      })
+    );
   }
 
   /**
@@ -157,9 +261,13 @@ export class ConfigStore {
 
   /** Remember the voice for one provider, leaving the others alone. */
   async saveSelectedVoice(provider: ProviderId, voiceId: string): Promise<void> {
-    const voices = await this.readSelectedVoices();
-    voices[provider] = voiceId;
-    await this.area.set({ [SELECTED_VOICES_KEY]: voices });
+    return this.writes(() =>
+      withStorageLock(SELECTED_VOICES_KEY, async () => {
+        const voices = await this.readSelectedVoices();
+        voices[provider] = voiceId;
+        await this.area.set({ [SELECTED_VOICES_KEY]: voices });
+      })
+    );
   }
 
   /**
@@ -188,9 +296,13 @@ export class ConfigStore {
   async saveVoiceName(provider: ProviderId, voiceId: string, name: string): Promise<void> {
     if (voiceId === '' || name === '') return;
 
-    const names = await this.getVoiceNames();
-    names[provider] = { ...names[provider], [voiceId]: name };
-    await this.area.set({ [VOICE_NAMES_KEY]: names });
+    return this.writes(() =>
+      withStorageLock(VOICE_NAMES_KEY, async () => {
+        const names = await this.getVoiceNames();
+        names[provider] = { ...names[provider], [voiceId]: name };
+        await this.area.set({ [VOICE_NAMES_KEY]: names });
+      })
+    );
   }
 
   /** The voice map, with anything that is not a non-empty string discarded. */

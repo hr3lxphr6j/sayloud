@@ -530,6 +530,25 @@ describe('SpeakerRouter', () => {
       expect(ownCloud.requests).toEqual([]);
     });
 
+    it('ends the sentence a switch cut off before it ever started', async () => {
+      const { state, routed, ownBrowser, ownCloud, seen } = await playingRouter();
+
+      // The engine asked for a sentence and is in `loading`: the cloud speaker
+      // has not reported `start` yet. Switching now stops the pending
+      // synthesis, and without an `end` the engine waits for one that will
+      // never come.
+      routed.speak(REQUEST);
+      expect(ownCloud.requests).toEqual([REQUEST]);
+
+      state.config = null;
+      await routed.refresh();
+
+      expect(seen).toEqual(['end']);
+
+      routed.speak(REQUEST);
+      expect(ownBrowser.requests).toEqual([REQUEST]);
+    });
+
     it('says nothing when the change happens between sentences', async () => {
       const { state, routed, ownCloud, seen } = await playingRouter();
       ownCloud.deliver('start', undefined);

@@ -162,6 +162,43 @@ describe('OffscreenSpeaker', () => {
       expect(channel.commands).toContainEqual({ type: 'setVolume', volume: 1.2 });
     });
 
+    it('stops forwarding playback events once paused, except the paused one', async () => {
+      const paused: number[] = [];
+      speaker.on('paused', (time) => paused.push(time));
+      speaker.speak({ text: 'hello', voice: 'v1', rate: 1, lang: 'en' });
+      const id = utteranceId(channel.commands);
+      await tick();
+      events.deliver({ type: 'word', id, charStart: 0, charEnd: 5 });
+
+      speaker.pause();
+      // The offscreen document can have already scheduled these when the pause
+      // reached it. Forwarding them makes the engine advance a paused session.
+      events.deliver({ type: 'word', id, charStart: 5, charEnd: 10 });
+      events.deliver({ type: 'sentence-end', id });
+
+      expect(words).toEqual([{ charStart: 0, charEnd: 5 }]);
+      expect(ends).toBe(0);
+
+      // The position is the one event a paused utterance still owes: the engine
+      // resumes from it.
+      events.deliver({ type: 'paused', id, currentTimeMs: 640 });
+      expect(paused).toEqual([640]);
+      expect(speaker.getCurrentTimeMs()).toBe(640);
+    });
+
+    it('forwards playback events again once a new utterance starts', async () => {
+      speaker.speak({ text: 'first', voice: 'v1', rate: 1, lang: 'en' });
+      await tick();
+      speaker.pause();
+      speaker.speak({ text: 'second', voice: 'v1', rate: 1, lang: 'en' });
+      const id = channel.commands.findLast((command) => command.type === 'synthesize')?.id ?? '';
+      await tick();
+
+      events.deliver({ type: 'sentence-end', id });
+
+      expect(ends).toBe(1);
+    });
+
     it('sends an empty voice id when the engine resolved no voice', async () => {
       speaker.speak({ text: 'hello', rate: 1, lang: 'en' });
       await tick();
@@ -285,6 +322,32 @@ describe('OffscreenSpeaker', () => {
   });
 
   describe('setVolume', () => {
+    it('plays a pending sentence at the volume set while it was being synthesized', async () => {
+      let finishSynthesis: (reply: SynthesizeReply) => void = () => {};
+      vi.mocked(channel.channel.sendCommand).mockImplementation((command) => {
+        channel.commands.push(command);
+        return command.type === 'synthesize'
+          ? new Promise((resolve) => {
+              finishSynthesis = resolve;
+            })
+          : Promise.resolve(undefined);
+      });
+
+      speaker.speak({ text: 'hello', voice: 'v1', rate: 1, lang: 'en', volume: 0.2 });
+      speaker.setVolume(0.9);
+      finishSynthesis({ durationMs: 1000, hasTimings: false });
+      await tick();
+
+      // A volume change during synthesis is the one the reader asked for; the
+      // volume captured when `speak` was called would undo it at the last
+      // moment.
+      const playIndex = channel.commands.findIndex((command) => command.type === 'play');
+      expect(playIndex).toBeGreaterThan(0);
+      const beforePlay = channel.commands.slice(0, playIndex);
+      const volume = beforePlay.filter((command) => command.type === 'setVolume').at(-1);
+      expect(volume).toEqual({ type: 'setVolume', volume: 0.9 });
+    });
+
     it('changes the volume of the sentence that is playing, without creating a document', async () => {
       speaker.speak({ text: 'hello', voice: 'v1', rate: 1, lang: 'en' });
       await tick();

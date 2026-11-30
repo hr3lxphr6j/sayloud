@@ -71,9 +71,11 @@ pub struct Phonemizer {
     dictionaries: DictionaryRegistry,
     /// The Japanese segmenter, built once from the dictionary bytes.
     ///
-    /// Not rebuilt on a later `prepare`: the dictionary is immutable and never
-    /// evicted, so a second build could only arrive at the same object at the
-    /// cost of another 199 MB of copying.
+    /// Not rebuilt on a later `prepare`: it is what the container became, and the
+    /// container is released as soon as it exists (`build_backends`), so a second
+    /// build would find nothing to read and cost another 199 MB of copying if it
+    /// did. `Some` is therefore the permanent state once Japanese is prepared, and
+    /// the `is_none()` check in `build_backends` is what makes the release safe.
     japanese: Option<SegmenterJa>,
     /// The Chinese segmenter, built the same way and for the same reason.
     ///
@@ -306,15 +308,7 @@ impl Phonemizer {
                     if !vocab.replacement_is_terminal() {
                         return None;
                     }
-                    let moved = spans.into_iter().map(|span| {
-                        let (_, end) = offsets[span.phoneme_end - 1];
-                        PhonemeSpan {
-                            phoneme_start: offsets[span.phoneme_start].0,
-                            phoneme_end: end,
-                            ..span
-                        }
-                    });
-                    Some(moved.collect())
+                    Some(move_spans(spans, &offsets))
                 }
             }
         });
@@ -349,6 +343,14 @@ impl Phonemizer {
     /// a text normalizer parses a handful of FSTs, so a corrupt file fails here —
     /// when the voice is picked — rather than in the middle of a sentence.
     ///
+    /// It is also literally where two of them stop being bytes: each segmenter
+    /// copies what it needs into its own structures, and the container it read is
+    /// then freed through [`DictionaryRegistry::consume`]. Japanese is the case
+    /// that matters — 190 MB — and the release is what keeps the steady state at
+    /// one copy instead of two. Releasing after a successful build is what makes
+    /// the failure path retryable: a container that failed to parse is still
+    /// loaded.
+    ///
     /// The text normalizers are the one exception to "additive": for each of the
     /// three languages, a missing FST is `None` rather than an error, because the
     /// numeral reader it replaces is still the fallback. A caller that went
@@ -361,16 +363,31 @@ impl Phonemizer {
             if let Some(bytes) = self.dictionaries.get(UNIDIC_JA) {
                 self.japanese = Some(SegmenterJa::from_container(bytes)?);
             }
+            // The segmenter owns its own copy of the nine components now, and the
+            // container it was built from is 190 MB that nothing will read again.
+            // Released *after* the `?` above: a container that failed to build
+            // stays loaded, because the retry has to read the same bytes.
+            self.dictionaries.consume(UNIDIC_JA);
         }
         if self.chinese.is_none() {
             if let Some(bytes) = self.dictionaries.get(JIEBA_ZH) {
                 self.chinese = Some(SegmenterZh::from_dictionary(bytes)?);
             }
+            // Same as Japanese, one fiftieth the size: jieba parses the word list
+            // into its own structures, so the 4.8 MB of text is dead weight.
+            self.dictionaries.consume(JIEBA_ZH);
         }
         // Every FST the language's configuration will ask for, or none of them:
         // a tagger with no verbalizer can only fail, and so can a configuration
         // whose preprocessor was never supplied. See `build_tn` for why the
         // failure here is `None` and not an error.
+        //
+        // The FST bytes are **not** consumed after the build the way the two word
+        // lists are. `WETEXT_TN_FULL_TO_HALF` is shared: English and Japanese both
+        // declare it, and consuming it while building one normalizer would leave
+        // the other's `build_tn` reading `None` and quietly falling back to the
+        // hand-written numeral reader. The whole FST set is ~14 MB against the
+        // container's 190, so it is not worth a release order to save it.
         if self.english_tn.is_none() {
             self.english_tn = build_tn(
                 &self.dictionaries,
@@ -434,6 +451,37 @@ fn numerals_error(error: PipelineError, lang: &str) -> PhonemizeError {
         },
         other => PhonemizeError::Pipeline(other),
     }
+}
+
+/// Move spans onto the repaired string's offsets, dropping the ones that do not
+/// fit.
+///
+/// `offsets` is one `(start, end)` per character of the *pre-repair* phonemes,
+/// from [`Vocab::repair_offsets`]; a span names a half-open range of those
+/// characters, so its last character is `phoneme_end - 1` and its phoneme end is
+/// that character's end.
+///
+/// A span whose endpoints are not in `offsets` is dropped rather than clamped.
+/// Nothing here should produce one — the offsets come from the same string the
+/// spans were recorded against — but this is the one place in the crate where a
+/// bad index would panic the wasm worker instead of costing a highlight, and the
+/// rule the rest of the crate already follows is that no highlight beats a wrong
+/// one. `phoneme_end == 0` is the same case as an out-of-range index: an empty
+/// range has no last character to read.
+fn move_spans(spans: Vec<PhonemeSpan>, offsets: &[(usize, usize)]) -> Vec<PhonemeSpan> {
+    spans
+        .into_iter()
+        .filter_map(|span| {
+            let last = span.phoneme_end.checked_sub(1)?;
+            let (_, end) = *offsets.get(last)?;
+            let (start, _) = *offsets.get(span.phoneme_start)?;
+            Some(PhonemeSpan {
+                phoneme_start: start,
+                phoneme_end: end,
+                ..span
+            })
+        })
+        .collect()
 }
 
 /// One language's text normalizer, or `None` when any of its FSTs did not arrive.
@@ -620,4 +668,125 @@ fn backend_error(error: BackendError) -> JsValue {
 
 fn phonemize_error(error: PhonemizeError) -> JsValue {
     thrown_error(error.code(), &error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// One shipped dictionary asset, still compressed.
+    fn asset(name: &str) -> Vec<u8> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/dictionaries")
+            .join(format!("{name}.bin.zst"));
+        std::fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "no dictionary at {} ({error}); run scripts/setup/setup-lindera-dict.sh",
+                path.display()
+            )
+        })
+    }
+
+    /// The production `prepare` flow for Japanese: declare, load, finish.
+    fn prepared_japanese() -> Phonemizer {
+        let mut phonemizer = Phonemizer::new();
+        let names = phonemizer
+            .required_dictionaries("kokoro-v1", "ja-JP")
+            .expect("kokoro-v1 speaks ja");
+        for name in names {
+            phonemizer
+                .load_dictionary(&name, &asset(&name))
+                .unwrap_or_else(|_| panic!("{name} loads"));
+        }
+        phonemizer
+            .finish_loading()
+            .expect("every declared dictionary arrived");
+        phonemizer
+    }
+
+    fn japanese_options() -> PhonemizeOptions {
+        PhonemizeOptions {
+            vocab: "kokoro-v1".to_string(),
+            lang: "ja-JP".to_string(),
+        }
+    }
+
+    #[test]
+    fn building_the_japanese_segmenter_releases_its_container() {
+        let mut phonemizer = prepared_japanese();
+
+        // The assertion this test exists for: the 190 MB tar is not still
+        // resident under the name it was loaded as. `get` is the same accessor
+        // `build_backends` read it through.
+        assert!(
+            phonemizer.dictionaries.get(UNIDIC_JA).is_none(),
+            "the container is still held after the segmenter was built"
+        );
+
+        // Releasing is only safe because lindera owns its copy of the nine
+        // components — so the pipeline has to still work.
+        let result = phonemizer
+            .phonemize_with("学校", &japanese_options())
+            .expect("the segmenter built from the released container still reads");
+        assert!(!result.phonemes.is_empty(), "{result:?}");
+
+        // And the second `prepare` a voice switch causes must neither fail nor
+        // re-decompress. Garbage stands in for the asset: a `load` that decoded
+        // it would reject it, which is the cost this pins away (34 MB of fetch
+        // and 190 MB of decoding, for bytes that would be dropped again).
+        let names = phonemizer
+            .required_dictionaries("kokoro-v1", "ja-JP")
+            .expect("kokoro-v1 speaks ja");
+        for name in &names {
+            phonemizer
+                .load_dictionary(name, b"not a frame at all")
+                .expect("already arrived");
+        }
+        phonemizer
+            .finish_loading()
+            .expect("the consumed names still count as arrived");
+
+        assert!(phonemizer.dictionaries.get(UNIDIC_JA).is_none());
+        assert!(phonemizer
+            .phonemize_with("学校", &japanese_options())
+            .is_ok());
+    }
+
+    /// A span over `phoneme_start..phoneme_end`; the input range is not what
+    /// these tests are about.
+    fn span(phoneme_start: usize, phoneme_end: usize) -> PhonemeSpan {
+        PhonemeSpan {
+            char_start: 0,
+            char_end: 1,
+            phoneme_start,
+            phoneme_end,
+        }
+    }
+
+    #[test]
+    fn spans_move_onto_the_offsets_the_repair_produced() {
+        // `ɚ` → `əɹ`: two characters where there was one, so everything after it
+        // shifts right by one.
+        let offsets = [(0, 1), (1, 2), (2, 4), (4, 5)];
+
+        let moved = move_spans(vec![span(0, 2), span(2, 3)], &offsets);
+
+        assert_eq!(moved, vec![span(0, 2), span(2, 4)]);
+    }
+
+    #[test]
+    fn a_span_that_does_not_fit_the_offsets_is_dropped_rather_than_indexed() {
+        let offsets = [(0, 1), (1, 2)];
+
+        // In range; ends past the string; starts past it; and empty, whose
+        // `phoneme_end - 1` used to underflow before it could be out of bounds.
+        let moved = move_spans(
+            vec![span(0, 2), span(1, 9), span(7, 8), span(0, 0)],
+            &offsets,
+        );
+
+        assert_eq!(moved, vec![span(0, 2)]);
+    }
 }

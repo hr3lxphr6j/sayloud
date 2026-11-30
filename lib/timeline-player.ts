@@ -52,6 +52,13 @@ export interface AudioLike {
   onloadedmetadata: (() => void) | null;
   onerror: (() => void) | null;
   onended: (() => void) | null;
+  /**
+   * Re-run the element's resource selection, dropping what it had loaded.
+   *
+   * Optional so a test fake can leave it out; a real element always has it, and
+   * it is what actually frees the decoded buffers of a revoked blob.
+   */
+  load?(): void;
 }
 
 export interface LoadedAudioInfo {
@@ -84,7 +91,36 @@ export interface AudioContextLike {
   resume(): Promise<void>;
   createMediaElementSource(audio: AudioLike): MediaElementSourceLike;
   createGain(): GainNodeLike;
+  /** Releases the context's audio device; only ever called on a rejected graph. */
+  close(): Promise<void>;
   readonly destination: unknown;
+}
+
+/**
+ * One element waiting to know its duration.
+ *
+ * Split out so a `load` that is superseded while the element is still decoding
+ * can end that wait: `cancel()` drops the timer and the handlers, so a metadata
+ * event that arrives later cannot resolve a sentence nobody wants.
+ */
+interface PendingLoad {
+  /** The decoded duration; rejects with `LoadCancelledError` if cancelled. */
+  readonly duration: Promise<number>;
+  cancel(): void;
+}
+
+/**
+ * Why a wait for the element's duration ended without one.
+ *
+ * Internal to this module: a cancelled `load` reports itself by resolving null,
+ * and nobody else observes this. It exists so the abandoned promise carries a
+ * name instead of a bare `Error` if it ever does reach a console.
+ */
+class LoadCancelledError extends Error {
+  constructor() {
+    super('the audio was superseded before it was ready');
+    this.name = 'LoadCancelledError';
+  }
 }
 
 /** One routed sentence: the graph and the source node that feeds it. */
@@ -138,6 +174,16 @@ export class TimelinePlayer {
   private timer: number | null = null;
   /** Index into `current.timings` of the next word to report. */
   private nextWordIndex = 0;
+  /**
+   * Bumped by every `load` and every `stop`.
+   *
+   * A `load` awaits a graph and a decode, and either can outlast the reader's
+   * attention: a stop, or a sentence asked for later, has to win over work that
+   * is already in flight. Each load remembers the value it started under and
+   * rechecks it after every await; a mismatch means it was superseded, and what
+   * it created belongs to nobody.
+   */
+  private generation = 0;
 
   private volume = 1;
   /**
@@ -158,6 +204,13 @@ export class TimelinePlayer {
    */
   private graph: Graph | null = null;
   private graphDisabled = false;
+  /**
+   * The build in flight, so two sentences cannot create two contexts.
+   *
+   * A second context would never be routed to — and would never be closed — for
+   * the rest of the document's life.
+   */
+  private graphBuilding: Promise<Graph | null> | null = null;
 
   constructor(deps: TimelinePlayerDeps) {
     this.emit = deps.emit;
@@ -185,33 +238,60 @@ export class TimelinePlayer {
    *
    * Anything already loaded is stopped first, so a sentence that is replaced
    * mid-flight cannot keep playing over its successor.
+   *
+   * Resolves null when a `stop()` or a newer `load()` overtook this one while it
+   * was still preparing: nothing is installed, and everything this call created
+   * — url, element, routed source, timer — has already been released. That is
+   * not a failure to report (the audio was abandoned, not undecodable), which is
+   * why it is a result rather than a rejection: `TimelinePlayer`'s caller
+   * already has a "nothing to play" answer for exactly this case.
    */
-  async load(id: string, result: SynthesisResult): Promise<LoadedAudioInfo> {
+  async load(id: string, result: SynthesisResult): Promise<LoadedAudioInfo | null> {
     this.stop();
+    const generation = this.generation;
 
     const url = this.createObjectUrl(new Blob([result.audio], { type: result.mime }));
     const audio = this.createAudio();
     audio.playbackRate = this.rate;
     let source: MediaElementSourceLike | null = null;
+    let pending: PendingLoad | null = null;
+    let installed = false;
 
     try {
       // The handlers go on before the first await: the duration can be reported
       // as soon as `src` is set, and building the graph below must not be a
       // race the element can lose.
-      const ready = this.prepare(audio, url, result.durationMs);
-      // Handled here only so a rejection while the graph is being built is not
-      // reported as unhandled; the `await` below is what throws it.
-      ready.catch(() => {});
+      pending = this.prepare(audio, url, result.durationMs);
+      // Handled here only so a rejection while the graph is being built — or a
+      // cancellation that ends the wait after this call has already given up —
+      // is not reported as unhandled; the `await` below is what throws a real
+      // failure.
+      pending.duration.catch(() => {});
       source = await this.attachOutput(audio);
 
-      const durationMs = await ready;
+      // A stop or a newer sentence overtook this one while the graph was being
+      // built, and the element is not the one the reader is waiting for.
+      if (this.superseded(generation)) return null;
+
+      const durationMs = await pending.duration;
+      if (this.superseded(generation)) return null;
+
       const timings = sortTimings(result.timings);
       this.current = { id, audio, url, durationMs, timings, source };
+      installed = true;
       return { durationMs, hasTimings: timings.length > 0 };
-    } catch (error) {
-      source?.disconnect();
-      this.revokeObjectUrl(url);
-      throw error;
+    } finally {
+      // Every exit other than "this sentence is now the current one" — a
+      // supersede, a decode failure, a graph that threw — releases what this
+      // call made, so nothing outlives the sentence it was made for. The
+      // pending wait is cancelled rather than left running: its timer would
+      // otherwise fire ten seconds later for an element nobody holds.
+      if (!installed) {
+        pending?.cancel();
+        source?.disconnect();
+        releaseAudio(audio);
+        this.revokeObjectUrl(url);
+      }
     }
   }
 
@@ -266,19 +346,20 @@ export class TimelinePlayer {
 
   /** Pause and release the loaded sentence. Safe to call at any time. */
   stop(): void {
+    // Every load still preparing belongs to a request this stop abandons;
+    // bumping the generation is what tells it to release what it made instead
+    // of installing it over the sentence that comes next.
+    this.generation++;
     this.clearTimingTimer();
     this.nextWordIndex = 0;
 
     const current = this.current;
     if (!current) return;
 
-    current.audio.onended = null;
-    current.audio.onerror = null;
-    current.audio.onloadedmetadata = null;
-    current.audio.pause();
     // A routed source stays connected to the shared gain node otherwise, and
     // an article's worth of them would pile up for the document's lifetime.
     current.source?.disconnect();
+    releaseAudio(current.audio);
     this.revokeObjectUrl(current.url);
     this.current = null;
   }
@@ -354,15 +435,26 @@ export class TimelinePlayer {
   /**
    * The shared gain node, built once.
    *
+   * Sentences that load at the same time share one build: each would otherwise
+   * see an empty `graph` and create a context of its own, and the one that lost
+   * would hold an audio device nothing ever plays through or closes.
+   *
    * A context that cannot be created, or whose `resume()` does not reach
    * `running` — Chrome's autoplay policy in a document with no user gesture —
    * disables the graph for good, which is the only honest answer: some of the
    * audio would otherwise be routed and some not.
    */
-  private async ensureGraph(): Promise<Graph | null> {
-    if (this.graph) return this.graph;
-    if (this.graphDisabled) return null;
+  private ensureGraph(): Promise<Graph | null> {
+    if (this.graph) return Promise.resolve(this.graph);
+    if (this.graphDisabled) return Promise.resolve(null);
 
+    this.graphBuilding ??= this.buildGraph().finally(() => {
+      this.graphBuilding = null;
+    });
+    return this.graphBuilding;
+  }
+
+  private async buildGraph(): Promise<Graph | null> {
     const context = this.createAudioContext();
     if (!context) {
       this.graphDisabled = true;
@@ -377,6 +469,9 @@ export class TimelinePlayer {
 
     if (context.state !== 'running') {
       this.graphDisabled = true;
+      // A context that never started still holds an audio device for the
+      // document's lifetime, and nothing will be routed through this one.
+      void context.close().catch(() => {});
       return null;
     }
 
@@ -388,37 +483,59 @@ export class TimelinePlayer {
   }
 
   /** Attach the handlers and wait for the element to know its duration. */
-  private prepare(audio: AudioLike, url: string, fallbackMs: number): Promise<number> {
-    return new Promise<number>((resolve, reject) => {
-      let timer = 0;
-      const cleanup = () => {
+  private prepare(audio: AudioLike, url: string, fallbackMs: number): PendingLoad {
+    let timer = 0;
+    let cancel: (() => void) | null = null;
+
+    const duration = new Promise<number>((resolve, reject) => {
+      let settled = false;
+
+      // One exit for the timer, the element's handlers and a cancel alike: the
+      // first caller wins, and the handler that did not win can never fire for
+      // an element that is already gone.
+      const cleanup = (): boolean => {
+        if (settled) return false;
+        settled = true;
+        cancel = null;
         this.clearTimer(timer);
         audio.onloadedmetadata = null;
         audio.onerror = null;
+        return true;
       };
 
+      const complete = (durationMs: number): void => {
+        if (cleanup()) resolve(durationMs);
+      };
+      const fail = (error: Error): void => {
+        if (cleanup()) reject(error);
+      };
+
+      cancel = () => fail(new LoadCancelledError());
+
       timer = this.setTimer(() => {
-        cleanup();
-        reject(new Error('the audio did not become ready in time'));
+        fail(new Error('the audio did not become ready in time'));
       }, this.loadTimeoutMs);
 
       audio.onloadedmetadata = () => {
         const mediaMs = audio.duration * 1000;
-        cleanup();
         // An unbounded or unparsable duration falls back to whatever the
         // provider reported, which several of them leave at 0.
-        resolve(Number.isFinite(mediaMs) && mediaMs > 0 ? Math.round(mediaMs) : fallbackMs);
+        complete(Number.isFinite(mediaMs) && mediaMs > 0 ? Math.round(mediaMs) : fallbackMs);
       };
 
       audio.onerror = () => {
-        cleanup();
-        reject(new Error('the audio could not be decoded'));
+        fail(new Error('the audio could not be decoded'));
       };
 
       // Handlers first, source second: the metadata can be ready before a
       // listener attached afterwards would hear about it.
       audio.src = url;
     });
+
+    return {
+      duration,
+      cancel: () => cancel?.(),
+    };
   }
 
   private onEnded(id: string): void {
@@ -473,11 +590,32 @@ export class TimelinePlayer {
     this.emit({ type: 'word', id, charStart: word.charStart, charEnd: word.charEnd });
   }
 
+  /** Whether a `load` that started at `generation` has been overtaken. */
+  private superseded(generation: number): boolean {
+    return generation !== this.generation;
+  }
+
   private clearTimingTimer(): void {
     if (this.timer === null) return;
     this.clearTimer(this.timer);
     this.timer = null;
   }
+}
+
+/**
+ * Silence an element and drop the media resource it is holding.
+ *
+ * Revoking the blob url only stops future loads: an element that has already
+ * fetched it keeps the decoded buffers until it is told to let go, which is the
+ * pause → empty source → `load()` sequence Chromium releases media with.
+ */
+function releaseAudio(audio: AudioLike): void {
+  audio.onloadedmetadata = null;
+  audio.onerror = null;
+  audio.onended = null;
+  audio.pause();
+  audio.src = '';
+  audio.load?.();
 }
 
 /** Sorted by start time, so the scheduler can walk the list once. */

@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { PlaybackEngine } from '~/lib/playback-engine';
 import type { EngineEvent, SessionSnapshot } from '~/lib/protocol';
 import { type RouterPort, SessionRouter } from '~/lib/router';
-import { type SessionStorageArea, SNAPSHOT_KEY, SnapshotStore } from '~/lib/snapshot-store';
+import {
+  type SessionStorageArea,
+  SNAPSHOT_BACKUP_KEY,
+  SNAPSHOT_KEY,
+  SnapshotStore,
+} from '~/lib/snapshot-store';
 import type { Speaker, TtsApi, TtsVoiceLike } from '~/lib/speaker';
 import { VoiceCache } from '~/lib/voice-cache';
 
@@ -24,13 +29,15 @@ function fakeTts(): TtsApi {
   return { speak: vi.fn(), stop: vi.fn(), getVoices: vi.fn(async () => VOICES) };
 }
 
-function fakeArea(initial: Record<string, unknown> = {}): SessionStorageArea {
+function fakeArea(initial: Record<string, unknown> = {}) {
   const data = new Map<string, unknown>(Object.entries(initial));
-  return {
+  let writes = 0;
+  const area: SessionStorageArea = {
     async get(key) {
       return { [key]: data.get(key) };
     },
     async set(items) {
+      writes += 1;
       for (const [key, value] of Object.entries(items)) {
         // Chrome storage API behavior: setting undefined removes the key
         if (value === undefined) {
@@ -41,19 +48,44 @@ function fakeArea(initial: Record<string, unknown> = {}): SessionStorageArea {
       }
     },
     async remove(key) {
+      writes += 1;
       data.delete(key);
+    },
+  };
+  return {
+    area,
+    data,
+    /** How many write operations this area has been asked to perform. */
+    get writes(): number {
+      return writes;
     },
   };
 }
 
-function fakeSpeaker(): Speaker {
-  return {
+function fakeSpeaker() {
+  const listeners = new Map<string, Set<(payload: unknown) => void>>();
+  const speaker: Speaker = {
     speak: vi.fn(),
     stop: vi.fn(),
-    on() {
-      return () => {};
+    on(event, handler) {
+      let handlers = listeners.get(event);
+      if (!handlers) {
+        handlers = new Set();
+        listeners.set(event, handlers);
+      }
+      handlers.add(handler as (payload: unknown) => void);
+      return () => {
+        handlers.delete(handler as (payload: unknown) => void);
+      };
     },
     dispose: vi.fn(),
+  };
+  return {
+    speaker,
+    /** Deliver an event, as the browser voice or the cloud document would. */
+    fire(event: 'start' | 'word' | 'end', payload?: unknown): void {
+      for (const handler of listeners.get(event) ?? []) handler(payload);
+    },
   };
 }
 
@@ -81,14 +113,17 @@ function tick(): Promise<void> {
 function build(initial: Record<string, unknown> = {}) {
   const tts = fakeTts();
   const voices = new VoiceCache(tts);
+  const speaker = fakeSpeaker();
   const engine = new PlaybackEngine({
-    speaker: fakeSpeaker(),
+    speaker: speaker.speaker,
     resolveVoice: (lang) => voices.resolve(lang),
   });
-  const snapshots = new SnapshotStore(fakeArea(initial), fakeArea());
+  const session = fakeArea(initial);
+  const local = fakeArea();
+  const snapshots = new SnapshotStore(session.area, local.area);
   const router = new SessionRouter({ engine, snapshots, voices });
 
-  return { tts, voices, engine, snapshots, router };
+  return { tts, voices, engine, router, snapshots, speaker, session, local };
 }
 
 describe('SessionRouter.start', () => {
@@ -335,5 +370,84 @@ describe('SessionRouter.handleTabActivated', () => {
     // The fake speaker never reports `start`, so the session sits in `loading`:
     // what matters is that switching tabs did not pause it.
     expect(engine.getStatus().phase).toBe('loading');
+  });
+});
+
+describe('SessionRouter persistence', () => {
+  const SENTENCES = [
+    { text: 'Hello world.', lang: 'en' },
+    { text: 'Goodbye now.', lang: 'en' },
+  ];
+
+  /** A router with a document loaded and speaking in tab 1. */
+  async function reading() {
+    const built = build();
+    // Subscribing to the engine is `start()`'s job; without it a status event
+    // is never persisted and every assertion below would pass for the wrong
+    // reason.
+    await built.router.start();
+    const port = fakePort(1);
+    built.router.handlePort(port.port);
+    // The order a reader uses: say which document this is, then send it.
+    port.send({ type: 'sync', docId: 'doc-1' });
+    port.send({ type: 'load', sentences: SENTENCES, startIndex: 0, rate: 1 });
+    await tick();
+    await tick();
+    built.speaker.fire('start');
+    await tick();
+    return { ...built, port };
+  }
+
+  it('saves once per command, not once for the event and once for the command', async () => {
+    const { snapshots, port, session } = await reading();
+    const save = vi.spyOn(snapshots, 'save');
+    const writes = session.writes;
+
+    port.send({ type: 'sync', docId: 'doc-1' });
+    await tick();
+
+    // `sync` re-announces the status, and that event is what persists it. The
+    // dispatch saving again writes the same snapshot a second time — and the
+    // store drops a snapshot that is already there, so neither reaches storage.
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(session.writes).toBe(writes);
+  });
+
+  it('keeps word progress out of the durable backup', async () => {
+    const { speaker, session, local } = await reading();
+    const durable = local.writes;
+
+    speaker.fire('word', { charStart: 0, charEnd: 5 });
+    await tick();
+
+    // The in-memory session store keeps the fast path current; the on-disk copy
+    // is for a browser restart, which resumes at a sentence anyway. Writing it
+    // on every word puts a full snapshot on disk several times a second.
+    expect(session.data.get(SNAPSHOT_KEY)).toMatchObject({ resumeOffset: 5 });
+    expect(local.writes).toBe(durable);
+  });
+
+  it('writes the durable backup when the sentence changes', async () => {
+    const { speaker, local } = await reading();
+    const durable = local.writes;
+
+    speaker.fire('end');
+    await tick();
+
+    expect(local.writes).toBeGreaterThan(durable);
+    expect(local.data.get(SNAPSHOT_BACKUP_KEY)).toMatchObject({ index: 1 });
+  });
+
+  it('writes the durable backup when the user pauses', async () => {
+    const { speaker, local, port } = await reading();
+    speaker.fire('word', { charStart: 0, charEnd: 5 });
+    await tick();
+    const durable = local.writes;
+
+    port.send({ type: 'pause' });
+    await tick();
+
+    expect(local.writes).toBeGreaterThan(durable);
+    expect(local.data.get(SNAPSHOT_BACKUP_KEY)).toMatchObject({ index: 0, resumeOffset: 5 });
   });
 });

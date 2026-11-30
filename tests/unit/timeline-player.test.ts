@@ -60,6 +60,7 @@ function fakeAudios() {
       onloadedmetadata: null,
       onerror: null,
       onended: null,
+      load: vi.fn(),
     };
     created.push(audio);
     return audio;
@@ -125,6 +126,7 @@ function fakeGraph(options: { startable?: boolean; available?: boolean } = {}) {
       return source;
     }),
     createGain: vi.fn(() => gain),
+    close: vi.fn(async () => {}),
     destination: {},
   };
 
@@ -224,6 +226,61 @@ describe('TimelinePlayer', () => {
       expect(first.pause).toHaveBeenCalled();
       expect(revoked).toEqual(['blob:0']);
       expect(player.currentId).toBe('b');
+    });
+
+    it('releases a sentence that a newer load overtook', async () => {
+      const first = player.load('a', result());
+      // Captured in the same tick, so the outcome is inspected even though the
+      // newer sentence finishes first.
+      const cancelled = expect(first).resolves.toBeNull();
+      const second = player.load('b', result());
+      audios.metadata(audios.at(1), 1);
+      // The abandoned element answers too; an implementation that kept
+      // listening would install it over the sentence that came after it.
+      audios.metadata(audios.at(0), 5);
+
+      // The superseded load says so with a null, rather than claiming a
+      // sentence it threw away is ready.
+      await cancelled;
+      await expect(second).resolves.toEqual({ durationMs: 1000, hasTimings: false });
+
+      // Everything the abandoned load built is gone: its url, its element, and
+      // the timer that would have fired ten seconds later for an element
+      // nothing holds any more.
+      expect(revoked).toEqual(['blob:0']);
+      expect(audios.at(0).src).toBe('');
+      expect(audios.at(0).load).toHaveBeenCalled();
+      expect(clock.size).toBe(0);
+      expect(player.currentId).toBe('b');
+    });
+
+    it('cannot be revived by the superseded element reporting late', async () => {
+      const first = player.load('a', result());
+      const cancelled = expect(first).resolves.toBeNull();
+      const second = player.load('b', result());
+      audios.metadata(audios.at(1), 1);
+
+      await expect(second).resolves.toBeDefined();
+
+      const stale = audios.at(0);
+      // The handlers are detached, so a duration arriving after the fact is not
+      // heard — and the newer sentence stays current even if it were.
+      expect(stale.onloadedmetadata).toBeNull();
+      audios.metadata(stale, 5);
+      await cancelled;
+
+      expect(player.currentId).toBe('b');
+      expect(player.getCurrentTimeMs()).toBe(0);
+    });
+
+    it('drops the media resource when the sentence is released', async () => {
+      await load('a', result({ timings: TIMINGS }));
+      await player.play('a');
+
+      player.stop();
+
+      expect(audios.at(0).src).toBe('');
+      expect(audios.at(0).load).toHaveBeenCalled();
     });
   });
 
@@ -551,6 +608,52 @@ describe('TimelinePlayer', () => {
 
       expect(graph.sources[0]?.disconnect).toHaveBeenCalled();
       expect(graph.sources[1]?.disconnect).not.toHaveBeenCalled();
+    });
+
+    it('releases the routed source of a sentence a newer load overtook', async () => {
+      player = withGraph();
+      const first = player.load('a', result());
+      const cancelled = expect(first).resolves.toBeNull();
+      const second = player.load('b', result());
+      audios.metadata(audios.at(1), 1);
+      audios.metadata(audios.at(0), 5);
+
+      await cancelled;
+      await expect(second).resolves.toBeDefined();
+
+      // A source that is left connected to the shared gain node outlives the
+      // sentence it was made for, and an article's worth would pile up. Exactly
+      // one of the two is the abandoned sentence's.
+      expect(graph.sources).toHaveLength(2);
+      expect(
+        graph.sources.filter((source) => source.disconnect.mock.calls.length > 0)
+      ).toHaveLength(1);
+      expect(player.currentId).toBe('b');
+    });
+
+    it('builds one context for two sentences that load at once', async () => {
+      player = withGraph();
+      const first = player.load('a', result());
+      const cancelled = expect(first).resolves.toBeNull();
+      const second = player.load('b', result());
+      audios.metadata(audios.at(1), 1);
+      audios.metadata(audios.at(0), 5);
+
+      await cancelled;
+      await expect(second).resolves.toBeDefined();
+
+      // A second context would never be routed to, and never closed.
+      expect(createContext).toHaveBeenCalledTimes(1);
+    });
+
+    it('closes a context that never reaches running', async () => {
+      player = withGraph({ startable: false });
+      await load('a', result());
+
+      // The fallback gives the headroom up, but not the audio device: a context
+      // that would not start has to be let go of or it holds one for the rest
+      // of the document's life.
+      expect(graph.context.close).toHaveBeenCalledTimes(1);
     });
 
     it('falls back to the element volume when there is no audio context', async () => {

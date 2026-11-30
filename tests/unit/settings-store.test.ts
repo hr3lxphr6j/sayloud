@@ -44,6 +44,46 @@ function fakeChanges() {
   };
 }
 
+/**
+ * A `navigator.locks` stand-in that really serializes, per lock name.
+ *
+ * Two stores in one test process stand in for two contexts (the side panel and
+ * the options page): they share no queue, so only a lock can order them.
+ */
+function fakeLocks() {
+  const tails = new Map<string, Promise<unknown>>();
+  const requested: string[] = [];
+  const manager = {
+    request<T>(name: string, callback: () => Promise<T>): Promise<T> {
+      requested.push(name);
+      const previous = tails.get(name) ?? Promise.resolve();
+      const run = previous.then(callback, callback);
+      tails.set(
+        name,
+        run.then(
+          () => undefined,
+          () => undefined
+        )
+      );
+      return run;
+    },
+  };
+  return { manager, requested };
+}
+
+/**
+ * Installs `manager` as `navigator.locks` for one test; returns the undo.
+ *
+ * `happy-dom` puts `locks` on the prototype with no `request`, so an own
+ * property shadows it and deleting that property restores the stub.
+ */
+function withLocks(manager: unknown): () => void {
+  Object.defineProperty(navigator, 'locks', { value: manager, configurable: true, writable: true });
+  return () => {
+    Reflect.deleteProperty(navigator, 'locks');
+  };
+}
+
 describe('SettingsStore.load', () => {
   it('returns the defaults before anything is saved', async () => {
     const { area } = fakeArea();
@@ -227,5 +267,79 @@ describe('SettingsStore.subscribe', () => {
     const store = new SettingsStore(fakeArea().area);
 
     expect(() => store.subscribe(vi.fn())()).not.toThrow();
+  });
+});
+
+describe('SettingsStore writes under concurrency', () => {
+  it('keeps both fields when two updates overlap', async () => {
+    const { area, data } = fakeArea();
+    const store = new SettingsStore(area);
+
+    await Promise.all([store.update({ volume: 0.5 }), store.update({ rate: 2 })]);
+
+    // Both used to read the defaults and write their own patch over them, so
+    // whichever finished last erased the other's change.
+    expect(data.get(SETTINGS_KEY)).toMatchObject({ volume: 0.5, rate: 2 });
+  });
+
+  it('keeps every field when the whole panel saves at once', async () => {
+    const { area, data } = fakeArea();
+    const store = new SettingsStore(area);
+
+    await Promise.all([
+      store.update({ volume: 0.75 }),
+      store.update({ rate: 1.5 }),
+      store.update({ autoScroll: false }),
+      store.update({ uiLang: 'ja' }),
+    ]);
+
+    expect(data.get(SETTINGS_KEY)).toMatchObject({
+      autoScroll: false,
+      rate: 1.5,
+      uiLang: 'ja',
+      volume: 0.75,
+    });
+  });
+
+  it('writes again after a write failed', async () => {
+    const { area, data } = fakeArea();
+    let failNext = true;
+    const flaky: LocalStorageArea = {
+      get: (keys) => area.get(keys),
+      async set(items) {
+        if (failNext) {
+          failNext = false;
+          throw new Error('quota exceeded');
+        }
+        await area.set(items);
+      },
+    };
+    const store = new SettingsStore(flaky);
+
+    await expect(store.update({ volume: 0.5 })).rejects.toThrow('quota exceeded');
+    await store.update({ rate: 2 });
+
+    // The queue waits for the failed write to settle, not to succeed.
+    expect(data.get(SETTINGS_KEY)).toMatchObject({ rate: 2 });
+  });
+
+  it('serializes two contexts through the Web Lock named after the key', async () => {
+    const { area, data } = fakeArea();
+    const locks = fakeLocks();
+    const restore = withLocks(locks.manager);
+
+    try {
+      // The side panel and the options page each build their own store over the
+      // same area, and share no queue.
+      const sidePanel = new SettingsStore(area);
+      const optionsPage = new SettingsStore(area);
+
+      await Promise.all([sidePanel.update({ volume: 0.5 }), optionsPage.update({ rate: 2 })]);
+    } finally {
+      restore();
+    }
+
+    expect(data.get(SETTINGS_KEY)).toMatchObject({ volume: 0.5, rate: 2 });
+    expect(locks.requested).toEqual([SETTINGS_KEY, SETTINGS_KEY]);
   });
 });

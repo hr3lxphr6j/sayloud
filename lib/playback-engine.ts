@@ -69,6 +69,16 @@ export class PlaybackEngine {
 
   private charsTotal = 0;
   private charsRead = 0;
+  /**
+   * Characters before each sentence, so offsets are a lookup rather than a sum.
+   *
+   * `starts[i]` is the length of every sentence before `i`; the array is one
+   * longer than `sentences` so the total is `starts[sentences.length]`. Word
+   * events land several times a second and each one needs this number, which is
+   * why it is kept beside the sentences it is derived from instead of being
+   * recomputed over the whole document on every event.
+   */
+  private starts: number[] = [];
   /** Offset of the last reported word inside the current sentence. */
   private wordOffset = 0;
   /**
@@ -195,7 +205,7 @@ export class PlaybackEngine {
       tabId: this.tabId,
       docId: this.docId,
       sentenceCount: this.sentences.length,
-      charsTotal: this.sentences.reduce((total, s) => total + s.text.length, 0),
+      charsTotal: this.charsTotal,
       index: this.index,
       resumeOffset: this.wordOffset,
       voice: this.voice,
@@ -220,6 +230,7 @@ export class PlaybackEngine {
     this.speaker.stop();
     // Sentences are intentionally not restored; they will be reloaded via sync.
     this.sentences = [];
+    this.starts = [];
     this.charsTotal = snapshot.charsTotal;
     this.index = clampIndex(snapshot.index, snapshot.sentenceCount);
     this.restoredIndex = snapshot.index;
@@ -250,13 +261,14 @@ export class PlaybackEngine {
     this.speaker.stop();
     this.resetTiming();
     this.sentences = [...sentences];
-    this.charsTotal = this.sentences.reduce((sum, s) => sum + s.text.length, 0);
+    this.starts = startsOf(this.sentences);
+    this.charsTotal = this.starts[this.sentences.length] ?? 0;
     this.rate = clampRate(rate);
     this.index = clampIndex(
       resume ? (this.restoredIndex ?? startIndex) : startIndex,
       this.sentences.length
     );
-    this.charsRead = charsBefore(this.sentences, this.index);
+    this.charsRead = this.charsBefore(this.index);
     this.wordOffset = resume
       ? Math.min(this.restoredWordOffset, this.sentences[this.index]?.text.length ?? 0)
       : 0;
@@ -350,7 +362,7 @@ export class PlaybackEngine {
     this.index = clampIndex(index, this.sentences.length);
     this.wordOffset = 0;
     this.resumeTimeMs = 0;
-    this.charsRead = charsBefore(this.sentences, this.index);
+    this.charsRead = this.charsBefore(this.index);
 
     if (this.phase === 'playing' || this.phase === 'loading') {
       this.setPhase('loading');
@@ -410,6 +422,7 @@ export class PlaybackEngine {
   stop(): void {
     this.speaker.stop();
     this.sentences = [];
+    this.starts = [];
     this.index = 0;
     this.voice = '';
     this.clearError();
@@ -430,6 +443,10 @@ export class PlaybackEngine {
    */
   private sync(docId: string): void {
     if (this.sentences.length === 0) {
+      // A different document means the restored position belongs to a page the
+      // reader has left. Keeping it would answer the reader's recovery with the
+      // old page's sentence, which is where a `load(resume: true)` would land.
+      if (this.docId !== '' && this.docId !== docId) this.forgetRestoredPosition();
       this.docId = docId;
       // Asked to catch a reconnected reader up, with nothing to catch it up to.
       // Saying so is the only way out of the standoff: the reader believes it
@@ -495,7 +512,7 @@ export class PlaybackEngine {
       this.index = index;
       this.voice = voice;
       this.wordOffset = 0;
-      this.charsRead = charsBefore(this.sentences, index);
+      this.charsRead = this.charsBefore(index);
       this.speaker.speak({
         text: sentence.text,
         voice,
@@ -518,7 +535,7 @@ export class PlaybackEngine {
   private onWord(span: { charStart: number; charEnd: number }): void {
     if (!this.sentences[this.index]) return;
     this.wordOffset = span.charEnd;
-    this.charsRead = charsBefore(this.sentences, this.index) + span.charEnd;
+    this.charsRead = this.charsBefore(this.index) + span.charEnd;
     this.emit({
       type: 'word',
       index: this.index,
@@ -530,7 +547,7 @@ export class PlaybackEngine {
   private onEnd(): void {
     const sentence = this.sentences[this.index];
     if (sentence) {
-      this.charsRead = charsBefore(this.sentences, this.index) + sentence.text.length;
+      this.charsRead = this.charsBefore(this.index) + sentence.text.length;
     }
 
     if (this.index >= this.sentences.length - 1) {
@@ -586,17 +603,65 @@ export class PlaybackEngine {
   private bindSpeakerEvents(): void {
     this.speakerSubscriptions.push(
       this.speaker.on('start', () => {
+        // Late events are the whole reason this guard exists. `chrome.tts`
+        // delivers the end of a stopped utterance from another task, and the
+        // offscreen document posts over `runtime.sendMessage`; a pause cannot
+        // recall either. Acting on one moves a session the user paused.
+        if (!this.expectingSpeech()) return;
         this.setPhase('playing');
         this.prefetchUpcoming();
       }),
-      this.speaker.on('word', (span) => this.onWord(span)),
-      this.speaker.on('end', () => this.onEnd()),
+      this.speaker.on('word', (span) => {
+        if (!this.expectingSpeech()) return;
+        this.onWord(span);
+      }),
+      this.speaker.on('end', () => {
+        if (!this.expectingSpeech()) return;
+        this.onEnd();
+      }),
       this.speaker.on('error', (message) => this.fail('tts-error', message)),
       this.speaker.on('paused', (currentTimeMs) => {
         this.resumeTimeMs = currentTimeMs;
         this.emitStatus();
       })
     );
+  }
+
+  /**
+   * Whether a speaker event still describes the utterance the engine awaits.
+   *
+   * `loading` counts: a sentence is being prepared and `speak` has been called
+   * for it, so its `start` (and even a very short sentence's `end`) belongs to
+   * the session. Every other phase is a session that has moved on — paused,
+   * stopped, ended or failed — and a speaker event arriving there is from the
+   * utterance that was abandoned.
+   */
+  private expectingSpeech(): boolean {
+    return this.phase === 'playing' || this.phase === 'loading';
+  }
+
+  /**
+   * Forget a position that belonged to a document the reader has left.
+   *
+   * The restored index and resume offset are only meaningful for the document
+   * they were saved from: `sync` proves a different one is here, so keeping
+   * them would make the reader's `load(resume: true)` resume at the old page's
+   * sentence.
+   */
+  private forgetRestoredPosition(): void {
+    this.index = 0;
+    this.charsRead = 0;
+    this.charsTotal = 0;
+    this.wordOffset = 0;
+    this.resumeTimeMs = 0;
+    this.restoredIndex = null;
+    this.restoredWordOffset = 0;
+  }
+
+  /** Characters before `index`, from the prefix sums built with the sentences. */
+  private charsBefore(index: number): number {
+    if (index <= 0) return 0;
+    return this.starts[Math.min(index, this.starts.length - 1)] ?? 0;
   }
 
   private unbindSpeakerEvents(): void {
@@ -672,10 +737,16 @@ function clampIndex(index: number, total: number): number {
   return Math.min(total - 1, Math.max(0, Math.floor(index)));
 }
 
-function charsBefore(sentences: EngineSentence[], index: number): number {
-  let total = 0;
-  for (let i = 0; i < index && i < sentences.length; i++) {
-    total += sentences[i]?.text.length ?? 0;
+/**
+ * The prefix sums `PlaybackEngine.starts` holds.
+ *
+ * One entry per sentence plus a final one for the total, so the characters
+ * before `i` and the document's length are both a lookup.
+ */
+function startsOf(sentences: EngineSentence[]): number[] {
+  const starts = [0];
+  for (const sentence of sentences) {
+    starts.push((starts[starts.length - 1] ?? 0) + sentence.text.length);
   }
-  return total;
+  return starts;
 }

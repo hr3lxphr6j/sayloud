@@ -46,7 +46,14 @@ export interface AudioCache {
 
 /** The player operations the worker needs. `TimelinePlayer` satisfies this. */
 export interface AudioTimeline {
-  load(id: string, result: SynthesisResult): Promise<LoadedAudioInfo>;
+  /**
+   * Decode and install one sentence.
+   *
+   * Resolves null when a `stop` or a newer `load` overtook this one while it was
+   * still preparing: nothing is installed, so there is nothing to play and
+   * nothing to report.
+   */
+  load(id: string, result: SynthesisResult): Promise<LoadedAudioInfo | null>;
   play(id: string, startTimeMs?: number): Promise<void>;
   pause(): void;
   stop(): void;
@@ -186,6 +193,12 @@ export class AudioWorker {
         await this.play(command.id, command.startTimeMs);
         return undefined;
       case 'pause': {
+        // Deliberately not a supersede. The engine resumes by speaking the
+        // sentence again, and a synthesis that is still running is exactly the
+        // audio it is about to need: aborting it would throw away a provider
+        // call and pay for it a second time on resume. `supersede` is what
+        // silences audio; a pause asks the player to stop advancing, so the
+        // bytes arriving a moment later are cached and never played.
         this.player.pause();
         // Report the current playback position so the engine can resume from
         // the exact position later.
@@ -210,16 +223,14 @@ export class AudioWorker {
   }
 
   /**
-   * Abandon whatever is in flight and silence the player.
+   * Abandon whatever is in flight, silence the player and forget the sentence.
    *
-   * A stop is a supersede plus forgetting the sentence that was playing: the
-   * next `synthesize` has nothing to report a pause for, so `currentId` goes
-   * too. Everything else is shared, and synchronous, so the order the two
-   * halves happen in cannot be observed.
+   * A stop is a supersede with nothing left to install: the next `synthesize`
+   * has nothing to report a pause for, so `currentId` goes too — which the
+   * supersede already does.
    */
   stop(): void {
     this.supersede();
-    this.currentId = null;
   }
 
   private async synthesize(
@@ -241,7 +252,7 @@ export class AudioWorker {
       // it still has to win over this result.
       if (!result || this.stale(generation)) return undefined;
 
-      const info = await this.load(command.id, result);
+      const info = await this.load(command.id, result, generation);
       if (!info) return undefined;
       if (this.stale(generation)) return undefined;
 
@@ -466,14 +477,17 @@ export class AudioWorker {
    * Abort the request in flight, silence the player, and return the new
    * generation.
    *
-   * `stop()` is this plus forgetting `currentId`; every other caller has work
-   * of its own to install and only needs the counter.
+   * Every caller installs work of its own, so this also forgets which sentence
+   * the player holds: the audio was stopped with it, and a pause that arrived
+   * in between would otherwise report a position for a sentence that is no
+   * longer loaded.
    */
   private supersede(): number {
     this.generation++;
     this.inFlight?.abort();
     this.inFlight = null;
     this.player.stop();
+    this.currentId = null;
     // A prefetch is for audio that is about to be needed; once the engine has
     // moved on, every outstanding one is for the wrong sentence.
     this.cancelPrefetches();
@@ -484,13 +498,26 @@ export class AudioWorker {
     return generation !== this.generation;
   }
 
-  /** Decode the audio, reporting a decode failure as an audio error. */
-  private async load(id: string, result: SynthesisResult): Promise<LoadedAudioInfo | null> {
+  /**
+   * Decode the audio, reporting a decode failure as an audio error.
+   *
+   * `generation` is the one the synthesis started with. Decoding is an await
+   * like any other, and a seek, a pause or a stop can land inside it: the audio
+   * that arrives afterwards belongs to a sentence nobody is waiting for, so it
+   * must not become the current one and must not be reported as a failure.
+   */
+  private async load(
+    id: string,
+    result: SynthesisResult,
+    generation: number
+  ): Promise<LoadedAudioInfo | null> {
     try {
       const info = await this.player.load(id, result);
+      if (info === null || this.stale(generation)) return null;
       this.currentId = id;
       return info;
     } catch (error) {
+      if (this.stale(generation)) return null;
       this.emitError(id, 'audio-error', errorMessage(error));
       return null;
     }

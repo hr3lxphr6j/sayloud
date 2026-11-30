@@ -13,7 +13,7 @@
  * its own store over the same area and keeps in step through `storage.onChanged`
  * rather than by sharing an object.
  */
-import type { LocalStorageArea } from './config-store';
+import { createWriteQueue, type LocalStorageArea, withStorageLock } from './config-store';
 import { asRecord } from './records';
 
 export const SETTINGS_KEY = 'sayloud:settings';
@@ -79,6 +79,9 @@ export interface StorageChangeApi {
 }
 
 export class SettingsStore {
+  /** This context's writes, one at a time; see `createWriteQueue`. */
+  private readonly writes = createWriteQueue();
+
   constructor(
     private readonly area: LocalStorageArea,
     private readonly changes?: StorageChangeApi
@@ -96,12 +99,22 @@ export class SettingsStore {
    * The patch is merged over what is already stored, so a caller that changes
    * one preference does not have to know the others, and what is written is the
    * normalized result rather than the raw patch.
+   *
+   * The read and the write are one step: the side panel, the options page, the
+   * PDF viewer and the reader in a page all write this key, and two of them that
+   * read before either writes would each store a settings object missing the
+   * other's change. The lock named after the key is what makes the second read
+   * wait for the first write; the instance queue orders this context alone.
    */
   async update(patch: Partial<Settings>): Promise<Settings> {
-    const current = await this.load();
-    const settings = normalizeSettings({ ...current, ...patch });
-    await this.area.set({ [SETTINGS_KEY]: settings });
-    return settings;
+    return this.writes(() =>
+      withStorageLock(SETTINGS_KEY, async () => {
+        const current = await this.load();
+        const settings = normalizeSettings({ ...current, ...patch });
+        await this.area.set({ [SETTINGS_KEY]: settings });
+        return settings;
+      })
+    );
   }
 
   /** Calls `listener` whenever the settings change. Returns an unsubscribe. */

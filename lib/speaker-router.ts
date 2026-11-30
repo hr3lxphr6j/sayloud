@@ -52,7 +52,15 @@ export class SpeakerRouter implements Speaker {
   private cloud: CloudSelection | null = null;
   private active: Speaker;
   private unbind: (() => void) | null = null;
-  /** True between the active speaker's `start` and its `end`. */
+  /**
+   * True from `speak` until the `end`, `error`, `pause` or `stop` that closes
+   * the utterance.
+   *
+   * Not "the speaker has reported `start`": the engine calls `speak` and then
+   * waits, and a switch to another speaker can land in the gap — the engine is
+   * in `loading` and no sound has been made yet. Stopping the old speaker
+   * silently there leaves the engine waiting for an `end` that never comes.
+   */
   private speaking = false;
   private refreshing: Promise<void> = Promise.resolve();
 
@@ -127,6 +135,7 @@ export class SpeakerRouter implements Speaker {
   }
 
   speak(request: SpeakRequest): void {
+    this.speaking = true;
     this.active.speak(request);
   }
 
@@ -235,15 +244,20 @@ export class SpeakerRouter implements Speaker {
    *
    * A sentence that was cut off will never end on its own, and the engine waits
    * for that end before it moves on — so the router reports it, and playback
-   * continues with the next sentence on the new voice. Nothing is reported when
-   * the engine is not mid-sentence, which is what keeps a paused session paused.
+   * continues with the next sentence on the new voice. That includes a sentence
+   * that had not started yet (the engine was still `loading`): the speaker was
+   * stopped just the same. Nothing is reported when the engine is not
+   * mid-sentence, which is what keeps a paused session paused.
    */
   private switchTo(next: Speaker): void {
     const wasSpeaking = this.speaking;
     this.speaking = false;
 
-    this.active.stop();
+    // Detach first, so nothing the outgoing speaker reports on its way out is
+    // forwarded: the `end` below is the one event the engine gets, and a second
+    // one would move the cursor twice.
     this.unbind?.();
+    this.active.stop();
     this.active = next;
     this.bind();
 

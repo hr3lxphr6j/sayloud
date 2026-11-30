@@ -6,10 +6,15 @@
 //! bytes and does the unpacking itself: swapping a dictionary format must not
 //! make the JS change.
 //!
-//! The registry holds decompressed bytes. That is the format the protocol asks
-//! for — "解压即可用" — and the one the lindera dictionary already has: its trie and
-//! connection matrix are prebuilt, so decompression is the whole of the load
-//! (measured: 199 MB in ~505 ms on a native release build).
+//! The registry holds decompressed bytes until a backend takes them. That is the
+//! format the protocol asks for — "解压即可用" — and the one the lindera dictionary
+//! already has: its trie and connection matrix are prebuilt, so decompression is
+//! the whole of the load (measured: 199 MB in ~505 ms on a native release build).
+//!
+//! "Until a backend takes them" is the second half: the segmenters and normalizers
+//! copy what they need out of the container while they are built, and a 190 MB
+//! tar nothing will read again is the largest thing this module could leak on a
+//! `wasm32` heap that never shrinks. See [`DictionaryRegistry::consume`].
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -278,6 +283,15 @@ pub enum DictionaryError {
     NotZstd { name: String, leading: Vec<u8> },
     /// A zstd frame that does not survive decoding.
     Decompress { name: String, detail: String },
+    /// A frame that would decompress to more than the asset's ceiling.
+    ///
+    /// Separate from [`Decompress`](Self::Decompress) so the message can carry
+    /// both numbers — what the frame claimed and what the limit is — because they
+    /// are what a packaging bug is diagnosed from. Still a *decompression*
+    /// failure from the caller's side, and it keeps that code: the JavaScript
+    /// side's reason table lists the codes it knows (`lib/models/phonemize-dict.ts`)
+    /// and a new string would degrade to `unknown` there.
+    TooLarge { name: String, size: u64, limit: u64 },
     /// `finish` was called before every required dictionary had arrived.
     Missing { names: Vec<String> },
 }
@@ -291,7 +305,7 @@ impl DictionaryError {
             Self::UnsupportedLanguage { .. } => "unsupported-language",
             Self::UnknownDictionary { .. } => "unknown-dictionary",
             Self::NotZstd { .. } => "dictionary-format",
-            Self::Decompress { .. } => "dictionary-decompress",
+            Self::Decompress { .. } | Self::TooLarge { .. } => "dictionary-decompress",
             Self::Missing { .. } => "missing-dictionaries",
         }
     }
@@ -331,6 +345,12 @@ impl std::fmt::Display for DictionaryError {
             Self::Decompress { name, detail } => {
                 write!(f, "{name:?} could not be decompressed: {detail}")
             }
+            Self::TooLarge { name, size, limit } => {
+                write!(
+                    f,
+                    "{name:?} would decompress to {size} bytes, above its {limit} byte limit"
+                )
+            }
             Self::Missing { names } => {
                 write!(f, "no bytes arrived for {}", names.join(", "))
             }
@@ -350,15 +370,35 @@ impl std::error::Error for DictionaryError {}
 /// - `declared` is everything ever asked for. [`load`](Self::load) accepts these
 ///   and no others, so a name that no one asked about is an error rather than a
 ///   silently useless 199 MB.
-/// - `loaded` is what is in memory. Never evicted: a dictionary is an immutable
-///   extension asset, and the alternative — dropping it when the user switches
-///   voices — buys back 199 MB at the price of a re-decompression on the way
-///   back.
+/// - `loaded` is what has arrived. A name is never removed from it — dropping
+///   one on a voice switch would buy back 199 MB at the price of a
+///   re-decompression on the way back — but the *bytes* behind a name that a
+///   backend has taken are dropped; see `Slot` below.
 #[derive(Debug, Default)]
 pub struct DictionaryRegistry {
     required: Vec<String>,
     declared: Vec<String>,
-    loaded: HashMap<String, Vec<u8>>,
+    loaded: HashMap<String, Slot>,
+}
+
+/// One dictionary's state in the registry.
+///
+/// `Consumed` is not "missing". The name stays in `loaded`, so
+/// [`DictionaryRegistry::finish`] still counts it as arrived and [`load`](DictionaryRegistry::load) is still
+/// the no-op a second `prepare` relies on — what is gone is the bytes, which a
+/// segmenter copied into its own structures while it was built.
+///
+/// The Japanese container is 190 MB and the segmenter built from it holds a
+/// second copy of the same nine files, which is the doubling this slot exists to
+/// remove: 400 MB of steady state becomes 200, and the freed 190 MB is reusable
+/// heap for whatever comes next (the model weights) rather than dead weight that
+/// can never be released again on `wasm32`.
+#[derive(Debug)]
+enum Slot {
+    /// Decompressed bytes that no backend has taken yet.
+    Bytes(Vec<u8>),
+    /// A backend was built from them; they have been freed.
+    Consumed,
 }
 
 impl DictionaryRegistry {
@@ -403,10 +443,10 @@ impl DictionaryRegistry {
     ///
     /// Safe to call twice for the same name: the second call is ignored, because
     /// `prepare` runs again on every voice switch and re-decompressing 199 MB to
-    /// arrive at the bytes already in memory is pure cost. A name that was never
-    /// declared is an error, not a silent no-op — dropping a dictionary would
-    /// otherwise show up as a few words mispronounced rather than as a failure to
-    /// start.
+    /// arrive at bytes that already built a backend is pure cost. A name that was
+    /// never declared is an error, not a silent no-op — dropping a dictionary
+    /// would otherwise show up as a few words mispronounced rather than as a
+    /// failure to start.
     pub fn load(&mut self, name: &str, compressed: &[u8]) -> Result<(), DictionaryError> {
         if !self.declared.iter().any(|declared| declared == name) {
             return Err(DictionaryError::UnknownDictionary {
@@ -419,7 +459,7 @@ impl DictionaryRegistry {
         }
 
         let decompressed = decompress(name, compressed)?;
-        self.loaded.insert(name.to_string(), decompressed);
+        self.loaded.insert(name.to_string(), Slot::Bytes(decompressed));
         Ok(())
     }
 
@@ -444,8 +484,65 @@ impl DictionaryRegistry {
     }
 
     /// The decompressed bytes of one dictionary, once it has arrived.
+    ///
+    /// `None` both for a name that has not arrived and for one whose bytes
+    /// [`consume`](Self::consume) freed; the two are deliberately not
+    /// distinguishable here, because every caller reads bytes to build something
+    /// and a consumed name has already built it. [`finish`](Self::finish) is the
+    /// one that answers "did it arrive", and it counts both.
     pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.loaded.get(name).map(Vec::as_slice)
+        match self.loaded.get(name)? {
+            Slot::Bytes(bytes) => Some(bytes.as_slice()),
+            Slot::Consumed => None,
+        }
+    }
+
+    /// Free the bytes of one dictionary, keeping the name as arrived.
+    ///
+    /// This is the other half of [`load`](Self::load): the bytes have served
+    /// their purpose once the segmenter or normalizer built from them owns what
+    /// it needs, and for Japanese that is 190 MB of a `wasm32` heap that never
+    /// gives memory back. After this, `get` answers `None`, `finish` still counts
+    /// the name as arrived, and a later `load` of the same name is still the
+    /// no-op that keeps a repeated `prepare` from re-decompressing the asset.
+    ///
+    /// Nothing can ask for the bytes afterwards: the only caller is
+    /// `Phonemizer::build_backends`, which builds each backend behind an
+    /// `is_none()` check, so from here on the backend is what answers.
+    pub fn consume(&mut self, name: &str) {
+        if let Some(slot) = self.loaded.get_mut(name) {
+            *slot = Slot::Consumed;
+        }
+    }
+}
+
+/// The most bytes one dictionary asset may decompress to.
+///
+/// A zstd frame *declares* its decompressed size in the header (§3.1.1's
+/// `Frame_Content_Size` field), and nothing obliges a shipped file to declare a
+/// sane one: `read_to_end` on a frame whose header says 4 GiB allocates until the
+/// worker dies. These are per-asset ceilings, a little above the size the shipped
+/// file decompresses to, so a rebuilt dictionary has room while a mislabelled or
+/// corrupt one is refused.
+///
+/// The numbers are checked against the assets that ship by
+/// `every_shipped_asset_fits_its_decompression_limit` below, which reads the frame
+/// headers without decompressing anything; an asset that grew past its ceiling
+/// fails there rather than at the first `prepare` after a release.
+fn decompression_limit(name: &str) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    match name {
+        // 190 MiB decompressed: the nine UniDic components, `dict.words` alone
+        // 101 MiB. 256 MiB leaves a rebuilt dictionary room and still keeps a
+        // bomb from reaching the worker's 4 GiB linear memory in one allocation.
+        UNIDIC_JA => 256 * MIB,
+        // 4.8 MiB decompressed — jieba's word list is plain text.
+        JIEBA_ZH => 16 * MIB,
+        // The FSTs, whose largest is English's verbalizer at 6.8 MiB and whose
+        // smallest is the shared preprocessor at 15 KB. One ceiling for all of
+        // them rather than a fourth table, because the spread is not a decision
+        // anyone makes: they are rebuilt together by one script.
+        _ => 16 * MIB,
     }
 }
 
@@ -468,13 +565,124 @@ fn decompress(name: &str, compressed: &[u8]) -> Result<Vec<u8>, DictionaryError>
             detail: error.to_string(),
         })?;
 
-    let mut decompressed = Vec::new();
-    decoder
+    // `StreamingDecoder::new` has parsed the frame header by now, so the size the
+    // frame declares is known before a byte of output is allocated. Checked
+    // before it is trusted: a declared size above the ceiling is the failure, not
+    // a reservation.
+    let limit = decompression_limit(name);
+    let declared = decoder.decoder.content_size();
+    if declared > limit {
+        return Err(DictionaryError::TooLarge {
+            name: name.to_string(),
+            size: declared,
+            limit,
+        });
+    }
+
+    // Preallocate what the header promises, which is what keeps `read_to_end`
+    // from walking the 128 MiB → 256 MiB doubling copies the 190 MiB UniDic used
+    // to cost. 0 means the frame does not declare a size; the `take` below is the
+    // real guard either way.
+    let reserved = usize::try_from(declared).unwrap_or(0);
+    let mut decompressed = Vec::with_capacity(reserved);
+
+    // `limit + 1` bytes of slack so that a frame of exactly the ceiling reads to
+    // its end, and the byte past it is what proves there was more — a frame that
+    // declares nothing, or lies, is bounded here rather than by its own header.
+    let mut limited = (&mut decoder).take(limit + 1);
+    limited
         .read_to_end(&mut decompressed)
         .map_err(|error| DictionaryError::Decompress {
             name: name.to_string(),
             detail: error.to_string(),
         })?;
 
+    let size = decompressed.len() as u64;
+    if size > limit {
+        return Err(DictionaryError::TooLarge {
+            name: name.to_string(),
+            size,
+            limit,
+        });
+    }
+
     Ok(decompressed)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// Every asset name this build declares, deduplicated — `full_to_half` and the
+    /// container are shared, and a name repeated is one asset.
+    fn declared_names() -> BTreeSet<&'static str> {
+        [Language::Ja, Language::Zh, Language::En]
+            .into_iter()
+            .flat_map(dictionaries_for)
+            .copied()
+            .collect()
+    }
+
+    /// Where one shipped asset lives.
+    fn asset_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/dictionaries")
+            .join(format!("{name}.bin.zst"))
+    }
+
+    #[test]
+    fn every_shipped_asset_fits_its_decompression_limit() {
+        // Header only: this reads the frame's declared size and decompresses
+        // nothing, so it is cheap even for the 190 MB dictionary. It is the test
+        // that makes the ceilings safe to keep low — a dictionary rebuilt bigger
+        // than its budget fails here, with the number, rather than at the first
+        // `prepare` after a release.
+        for name in declared_names() {
+            let path = asset_path(name);
+            let compressed = std::fs::read(&path).unwrap_or_else(|error| {
+                panic!(
+                    "no dictionary at {} ({error}); run `pnpm install` or \
+                     scripts/setup/setup-lindera-dict.sh",
+                    path.display()
+                )
+            });
+
+            let decoder =
+                StreamingDecoder::new(compressed.as_slice()).expect("the asset is a zstd frame");
+            let declared = decoder.decoder.content_size();
+            // 0 is "the frame does not declare one"; `decompress`'s `take` is
+            // what bounds such a frame, so there is nothing to compare here.
+            if declared == 0 {
+                continue;
+            }
+
+            assert!(
+                declared <= decompression_limit(name),
+                "{name}: the asset decompresses to {declared} bytes, above its {} byte limit",
+                decompression_limit(name)
+            );
+        }
+    }
+
+    #[test]
+    fn the_limit_is_reported_with_the_numbers_a_packaging_bug_needs() {
+        let error = DictionaryError::TooLarge {
+            name: UNIDIC_JA.to_string(),
+            size: 400 * 1024 * 1024,
+            limit: 256 * 1024 * 1024,
+        };
+
+        // The JavaScript side keys on the code, and this failure has to arrive on
+        // the same code as the other decompression ones — a code it does not know
+        // degrades to `unknown` and loses the message.
+        assert_eq!(error.code(), "dictionary-decompress");
+        let message = error.to_string();
+        assert!(message.contains(UNIDIC_JA), "{message}");
+        assert!(message.contains("419430400"), "{message}");
+        assert!(message.contains("268435456"), "{message}");
+    }
+}
+

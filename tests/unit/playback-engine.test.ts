@@ -58,8 +58,8 @@ function fakeSpeaker(options: { prefetch?: boolean; liveRate?: boolean } = {}) {
     dispose: vi.fn(),
   };
 
-  const deliver = (event: string, payload: unknown): void => {
-    if (!live) return;
+  const deliver = (event: string, payload: unknown, force = false): void => {
+    if (!live && !force) return;
     for (const handler of listeners.get(event) ?? []) {
       (handler as (value: unknown) => void)(payload);
     }
@@ -79,6 +79,19 @@ function fakeSpeaker(options: { prefetch?: boolean; liveRate?: boolean } = {}) {
       word: (charStart: number, charEnd: number) => deliver('word', { charStart, charEnd }),
       end: () => deliver('end', undefined),
       error: (message = 'boom') => deliver('error', message),
+      /**
+       * Events that arrive after the engine paused.
+       *
+       * The fake's `live` flag stands in for the generation counters the real
+       * speakers use, but a pause cannot recall an event that was already on
+       * its way: the browser voice fires one from another task, and the cloud
+       * document posts one over `runtime.sendMessage`. `late` delivers those.
+       */
+      late: {
+        start: () => deliver('start', undefined, true),
+        word: (charStart: number, charEnd: number) => deliver('word', { charStart, charEnd }, true),
+        end: () => deliver('end', undefined, true),
+      },
     },
   };
 }
@@ -271,6 +284,18 @@ describe('PlaybackEngine', () => {
       expect(status().phase).toBe('playing');
     });
 
+    it('counts the characters before the sentence once the cursor moves', () => {
+      engine.dispatch({ type: 'load', sentences: SENTENCES, startIndex: 2, rate: 1 });
+      fake.fire.start();
+      fake.fire.word(0, 4);
+
+      // 12 + 12 characters of the two sentences before it, plus four in.
+      expect(status().charsRead).toBe(28);
+      expect(status().charsTotal).toBe(TOTAL_CHARS);
+      expect(engine.getSnapshot()?.charsRead).toBe(28);
+      expect(engine.getSnapshot()?.charsTotal).toBe(TOTAL_CHARS);
+    });
+
     it('ends the session after the last sentence', () => {
       fake.fire.start();
       fake.fire.end();
@@ -335,6 +360,33 @@ describe('PlaybackEngine', () => {
 
       expect(status().phase).toBe('paused');
       expect(status().index).toBe(0);
+      expect(wordEvents()).toHaveLength(0);
+    });
+
+    it('ignores an end that arrives after the user paused', () => {
+      engine.dispatch({ type: 'pause' });
+      const spoken = fake.requests.length;
+
+      // The sentence's `end` was already on its way when the pause landed. A
+      // speaker cannot recall it, so the engine has to: advancing the cursor
+      // here reads the next sentence aloud while the session is paused.
+      fake.fire.late.end();
+
+      expect(status().phase).toBe('paused');
+      expect(status().index).toBe(0);
+      expect(fake.requests).toHaveLength(spoken);
+    });
+
+    it('ignores a start and words that arrive after the user paused', () => {
+      engine.dispatch({ type: 'pause' });
+      events.length = 0;
+
+      fake.fire.late.start();
+      fake.fire.late.word(0, 5);
+
+      // A start from the paused utterance would flip the phase back to
+      // `playing` with nothing audible, and a word would move the highlight.
+      expect(status().phase).toBe('paused');
       expect(wordEvents()).toHaveLength(0);
     });
 
@@ -814,6 +866,57 @@ describe('PlaybackEngine', () => {
 
       expect(lastStatus()?.phase).toBe('playing');
       expect(lastStatus()?.index).toBe(0);
+    });
+
+    it('forgets the restored position when a different document reconnects', () => {
+      const other = new PlaybackEngine({ speaker: fake.speaker, resolveVoice, now: () => time });
+      other.restore({
+        tabId: 7,
+        docId: 'old-doc',
+        sentenceCount: 3,
+        charsTotal: TOTAL_CHARS,
+        index: 2,
+        resumeOffset: 5,
+        voice: 'Samantha',
+        rate: 1,
+        charsRead: 26,
+        resumeTimeMs: 900,
+      });
+
+      other.dispatch({ type: 'sync', docId: 'new-doc' });
+
+      // The reader answers `session-lost` with `load(..., resume: true)`, and
+      // the restored index belongs to the page it has just left. Keeping it
+      // would resume a brand-new document at the old one's sentence.
+      other.load(SENTENCES, 0, 1, true);
+
+      expect(other.getStatus().index).toBe(0);
+      expect(other.getStatus().charsRead).toBe(0);
+      expect(other.getSnapshot()?.resumeOffset).toBe(0);
+      expect(other.getSnapshot()?.resumeTimeMs).toBe(0);
+    });
+
+    it('keeps the restored position when the same document reconnects', () => {
+      const other = new PlaybackEngine({ speaker: fake.speaker, resolveVoice, now: () => time });
+      other.restore({
+        tabId: 7,
+        docId: 'doc-1',
+        sentenceCount: 3,
+        charsTotal: TOTAL_CHARS,
+        index: 1,
+        resumeOffset: 7,
+        voice: 'Samantha',
+        rate: 1,
+        charsRead: 19,
+        resumeTimeMs: 850,
+      });
+
+      other.dispatch({ type: 'sync', docId: 'doc-1' });
+      other.load(SENTENCES, 0, 1, true);
+
+      expect(other.getStatus().index).toBe(1);
+      expect(other.getSnapshot()?.resumeOffset).toBe(7);
+      expect(other.getSnapshot()?.resumeTimeMs).toBe(850);
     });
 
     it('ends a session that belongs to a different document', () => {

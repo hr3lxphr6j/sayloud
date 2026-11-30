@@ -138,6 +138,31 @@ fn drops_characters_pinyin_pro_cannot_read_from_the_readings() {
     assert_eq!(readings[2], None);
 }
 
+#[test]
+fn a_long_run_keeps_the_phrases_at_its_start() {
+    // `maxProbability` scales the running product by `1e300` when it would
+    // underflow and counts the rescales in `decimal`; the unknown-character
+    // candidate in `pinyin-pro` 3.29.4 reports `decimal: 0` instead of the
+    // suffix's count, so once the suffix has been rescaled every position before
+    // it prefers an unread character over a phrase. This port corrects that (see
+    // `ChinesePinyin::segment`), and this is the case that shows it: without the
+    // correction the first 银行行长 comes out `xing2 chang2`, because 20
+    // repetitions are past the first rescale.
+    //
+    // 银行行长 is a phrase in both places, and the last repetition was always
+    // read correctly — the two together say the fix did not change the tail.
+    let long = "银行行长".repeat(20);
+    let readings = pinyin(&long);
+    assert_eq!(
+        readings[0..4].to_vec(),
+        ["yin2", "hang2", "hang2", "zhang3"]
+    );
+    assert_eq!(
+        readings[76..80].to_vec(),
+        ["yin2", "hang2", "hang2", "zhang3"]
+    );
+}
+
 // ---------------------------------------------------------------------- IPA
 
 /// The Han run's IPA, one space per syllable (`singleSyllableWords`).

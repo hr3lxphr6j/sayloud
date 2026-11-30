@@ -275,6 +275,38 @@ fn a_frame_that_cannot_be_decoded_is_reported_as_a_decompression_failure() {
 }
 
 #[test]
+fn a_frame_that_declares_more_than_its_limit_is_refused_before_it_is_decoded() {
+    let mut registry = declared("kokoro-v1", "ja-JP");
+
+    // A valid frame header whose `Frame_Content_Size` says 4 GiB — the shape of a
+    // zstd bomb, and of a file cut from one. The header is all this test needs:
+    // the ceiling is checked from it, before any output is allocated or any block
+    // decoded.
+    let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD];
+    // FHD: FCS field is 8 bytes (bits 7-6 = 11), and *not* single-segment, so a
+    // window descriptor follows. 0x00 is the smallest window (`ruzstd` accepts
+    // it), which is the point: the frame's own window check does not stop it,
+    // because a bomb can declare a small window and a huge content size.
+    frame.push(0b1100_0000);
+    frame.push(0x00);
+    frame.extend_from_slice(&(4u64 * 1024 * 1024 * 1024).to_le_bytes());
+
+    let error = registry
+        .load(UNIDIC, &frame)
+        .expect_err("4 GiB is above the dictionary's ceiling");
+
+    assert!(
+        matches!(error, DictionaryError::TooLarge { ref name, size, .. }
+            if name == UNIDIC && size == 4 * 1024 * 1024 * 1024),
+        "{error:?}"
+    );
+    // The same code as a corrupt frame: the JavaScript side knows that one, and
+    // its message is what a user sees.
+    assert_eq!(error.code(), "dictionary-decompress");
+    assert!(error.to_string().contains("limit"), "{error}");
+}
+
+#[test]
 fn finishing_before_every_dictionary_arrived_names_the_missing_ones() {
     let registry = declared("kokoro-v1", "ja-JP");
 
@@ -379,6 +411,32 @@ fn a_dictionary_stays_loadable_after_the_required_set_moved_on() {
 }
 
 #[test]
+fn releasing_a_dictionary_frees_its_bytes_without_forgetting_it_arrived() {
+    let mut registry = declared("kokoro-v1", "ja-JP");
+    registry
+        .load(UNIDIC, &fixture_bytes("test-dict.json.zst"))
+        .unwrap();
+    load_fixture(&mut registry, &WETEXT_JA);
+
+    // What `Phonemizer::build_backends` does once the segmenter exists.
+    registry.consume(UNIDIC);
+
+    // The bytes are gone — this is the 190 MB the review found resident — but the
+    // name still counts as arrived, or a second `prepare` for Japanese would fail
+    // with `missing-dictionaries` for a dictionary that is in fact built.
+    assert!(registry.get(UNIDIC).is_none());
+    registry.finish().expect("still arrived");
+
+    // And a later `load` is still the no-op it was: garbage rather than the
+    // asset, because a `load` that attempted a decode would reject it. That is
+    // the 34 MB fetch and 190 MB decode a voice switch would otherwise pay for
+    // bytes that a backend has already replaced.
+    registry.load(UNIDIC, b"not a frame at all").unwrap();
+    assert!(registry.get(UNIDIC).is_none());
+    registry.finish().unwrap();
+}
+
+#[test]
 fn every_failure_has_a_stable_code_for_the_javascript_side() {
     // `lib/models/phonemize-dict.ts` switches on these, so a rename here is a
     // silent behaviour change over there. Pinned deliberately.
@@ -414,6 +472,17 @@ fn every_failure_has_a_stable_code_for_the_javascript_side() {
             DictionaryError::Decompress {
                 name: String::new(),
                 detail: String::new(),
+            },
+            "dictionary-decompress",
+        ),
+        (
+            // Its own failure with its own message, and deliberately the same
+            // code: `FROM_WASM` in `lib/models/phonemize-dict.ts` lists the codes
+            // it knows, and a new one would arrive there as `unknown`.
+            DictionaryError::TooLarge {
+                name: String::new(),
+                size: 0,
+                limit: 0,
             },
             "dictionary-decompress",
         ),

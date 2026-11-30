@@ -34,7 +34,14 @@
 //!   `maxProbability` multiplies probabilities along the text, rescales anything
 //!   below `1e-300` by `1e300` and counts the rescales in `decimal`, then
 //!   compares `(decimal, probability)`. A plain `f64` product would underflow to
-//!   zero on a long sentence and every segmentation would tie.
+//!   zero on a long sentence and every segmentation would tie. **One correction
+//!   to the reference:** `pinyin-pro` 3.29.4 gives the unknown-character
+//!   candidate `decimal: 0` instead of the suffix's count, so once the suffix has
+//!   been rescaled every position before it prefers an unread character to a
+//!   phrase (the first 银行行长 of twenty repetitions comes out `xing2 chang2`).
+//!   `ChinesePinyin::segment` carries the count, as the pattern candidate
+//!   does; `a_long_run_keeps_the_phrases_at_its_start` is the case that shows
+//!   it.
 //! - **一, 不, 了 and 々 are read by rule, not from the table.** 一 before a
 //!   fourth tone is `yí`; between two of the same character it loses its tone
 //!   altogether; 了 with no Chinese character before it is `liǎo`; 々 repeats the
@@ -740,7 +747,15 @@ impl ChinesePinyin {
 
             let unknown = check_decimal(State {
                 probability: PROBABILITY_UNKNOWN * suffix.probability,
-                decimal: 0,
+                // `pinyin-pro` 3.29.4 passes `0` here and the reference is
+                // wrong: the unknown character's probability is multiplied by
+                // the suffix's, so it carries the suffix's rescale count, as the
+                // pattern candidate above does. With `0`, the first rescale in
+                // the suffix makes every position before it prefer the unknown
+                // candidate regardless of probability — 20 × 银行行长 reads its
+                // *first* 银行行长 as `xing2 chang2`. Deliberate divergence,
+                // pinned by `a_long_run_keeps_the_phrases_at_its_start`.
+                decimal: suffix.decimal,
                 pattern: None,
                 next_index,
             });

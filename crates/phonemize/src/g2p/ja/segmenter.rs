@@ -34,15 +34,19 @@
 //!
 //! # What it costs in memory
 //!
-//! The registry keeps the decompressed tar (199 MB), and the `Dictionary` built
-//! from it holds a second copy of the same nine files. That is ~399 MB for
-//! Japanese, against the 199 MB the dictionary itself needs. It is a known cost,
-//! not an oversight: the fix is either to release the container once the
-//! dictionary is built, or to leak one aligned buffer and hand lindera
-//! `Data::Static` slices of it, and both change the registry contract or
-//! depend on worker recycling behaviour that nothing here has verified yet. The
-//! memory budget has no test on either side of that trade; this is the item such
-//! a test should start from.
+//! The nine components are copied exactly once, out of the registry's tar and into
+//! lindera's own structures, so the build's peak is the container *plus* the
+//! dictionary (~400 MB). The container does not stay after that: this module
+//! borrows it, `Phonemizer::build_backends` consumes it as soon as the segmenter
+//! exists, and the 190 MB become allocator free space for the model weights
+//! instead of a resident second copy. `wasm32`'s linear memory never shrinks, so
+//! the peak is still the number to budget for — it just does not become the steady
+//! state.
+//!
+//! The other two memory guards live here as well, both because this is the one
+//! place a tar is taken apart: `MAX_COMPONENT_BYTES` caps one entry, and
+//! `unpack` reads the nine components by name rather than whatever the archive
+//! happens to carry.
 
 use std::borrow::Cow;
 use std::io::Read;
@@ -73,6 +77,25 @@ const CHAR_DEF: &str = "char_def.bin";
 const UNK: &str = "unk.bin";
 const MATRIX: &str = "matrix.mtx";
 const METADATA: &str = "metadata.json";
+
+/// Every file name [`SegmenterJa::from_container`] takes out of the container.
+///
+/// The one list [`unpack`] filters on. It is also what makes "the container is a
+/// tar" a closed set rather than an open one: nine known names are read, and
+/// anything else a (possibly rebuilt or corrupted) archive carries is skipped
+/// without being copied into the heap.
+const COMPONENTS: [&str; 9] = [
+    TRIE, VALS_IDX, VALS, WORDS_IDX, WORDS, CHAR_DEF, UNK, MATRIX, METADATA,
+];
+
+/// The most bytes one component of the container may occupy.
+///
+/// `dict.words` is the largest at 101 MiB and `matrix.mtx` the second at 68 MiB,
+/// so this is a little above what the shipped dictionary needs and well below what
+/// the container as a whole is allowed to be (see
+/// `crate::dictionary`'s per-asset ceilings). A tar header's size field is a `u64`
+/// with no reason to be honest, and `Vec::with_capacity` believes it.
+const MAX_COMPONENT_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The schema field the katakana reading lives in.
 ///
@@ -358,9 +381,9 @@ fn read_one_token(token: &JaToken) -> String {
 
 /// Take one file out of the unpacked container, by name.
 ///
-/// Removes rather than copies: the largest component is 32.7 MB
-/// (`dict.words`), and handing lindera a clone of it would double that for no
-/// reason — `Data` owns its `Vec` either way.
+/// Removes rather than copies: the largest component is 101 MB (`dict.words`),
+/// and handing lindera a clone of it would double that for no reason — `Data`
+/// owns its `Vec` either way.
 fn take(files: &mut Vec<(String, Vec<u8>)>, name: &str) -> Result<Vec<u8>, SegmenterError> {
     let index = files
         .iter()
@@ -374,12 +397,16 @@ fn take(files: &mut Vec<(String, Vec<u8>)>, name: &str) -> Result<Vec<u8>, Segme
 /// Read the nine files out of the tar container.
 ///
 /// Matched on the file name alone, so the archive's directory prefix is the
-/// packer's business and not a second thing that has to agree.
+/// packer's business and not a second thing that has to agree. Only the names in
+/// [`COMPONENTS`] are read: an entry this dictionary is not made of never reaches
+/// the heap, and a *missing* one is caught by name in [`take`] rather than by
+/// arithmetic here — so an unexpected extra entry is skipped rather than an error,
+/// which is what the loader did with it before there was a whitelist.
 fn unpack(container: &[u8]) -> Result<Vec<(String, Vec<u8>)>, SegmenterError> {
     let mut archive = tar::Archive::new(container);
     let entries = archive.entries().map_err(container_error)?;
 
-    let mut files = Vec::new();
+    let mut files = Vec::with_capacity(COMPONENTS.len());
     for entry in entries {
         let mut entry = entry.map_err(container_error)?;
 
@@ -387,15 +414,34 @@ fn unpack(container: &[u8]) -> Result<Vec<(String, Vec<u8>)>, SegmenterError> {
 
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             // A directory entry, or a name that is not UTF-8. Neither is a file
-            // this dictionary is made of, so skipping is right — and a *missing*
-            // file is caught by name below rather than by arithmetic here.
+            // this dictionary is made of, so skipping is right.
             continue;
         };
         if !entry.header().entry_type().is_file() {
             continue;
         }
+        if !COMPONENTS.contains(&name) {
+            continue;
+        }
 
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        // Checked before the read, and before the capacity: a header's size is
+        // what it claims, so a 4 GB entry has to fail here rather than allocate.
+        let size = entry.size();
+        if size > MAX_COMPONENT_BYTES {
+            return Err(SegmenterError::Container {
+                detail: format!(
+                    "{name}: {size} bytes is above the {MAX_COMPONENT_BYTES} byte limit"
+                ),
+            });
+        }
+        // `usize::try_from` rather than `as usize`: on `wasm32` a `usize` is 32
+        // bits, so a `u64` size that survived the ceiling above would otherwise
+        // be truncated into a plausible-little capacity.
+        let capacity = usize::try_from(size).map_err(|_| SegmenterError::Container {
+            detail: format!("{name}: {size} bytes does not fit this target's usize"),
+        })?;
+
+        let mut bytes = Vec::with_capacity(capacity);
         entry
             .read_to_end(&mut bytes)
             .map_err(|error| SegmenterError::Container {
@@ -405,4 +451,69 @@ fn unpack(container: &[u8]) -> Result<Vec<(String, Vec<u8>)>, SegmenterError> {
     }
 
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tar archive holding `files`, zero-filled.
+    fn container(files: &[(&str, u64)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, size) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_size(*size);
+            builder
+                .append_data(&mut header, name, std::io::repeat(0).take(*size))
+                .expect("writes the entry");
+        }
+        builder.into_inner().expect("finishes the archive")
+    }
+
+    /// A tar header alone: a declared size with no bytes behind it, which is
+    /// exactly what an entry too large to allocate looks like to `unpack`.
+    fn header_only(name: &str, size: u64) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(size);
+        header.set_path(name).expect("sets the path");
+        header.set_cksum();
+        header.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn an_entry_the_dictionary_is_not_made_of_is_skipped() {
+        // A container is one asset from the wire. An archive carrying more than
+        // the nine components must not turn that extra into a heap copy.
+        let files = unpack(&container(&[("dict.trie", 4), ("README.md", 64)]))
+            .expect("a tar of one component and one stranger");
+
+        assert_eq!(files, vec![("dict.trie".to_string(), vec![0; 4])]);
+    }
+
+    #[test]
+    fn a_component_is_matched_by_its_file_name_alone() {
+        // The archive's directory prefix is the packer's business; lindera's
+        // `load_from_path` reads the names without it.
+        let files =
+            unpack(&container(&[("unidic/dict.trie", 4)])).expect("a tar with a directory prefix");
+
+        assert_eq!(files, vec![("dict.trie".to_string(), vec![0; 4])]);
+    }
+
+    #[test]
+    fn a_component_above_the_ceiling_is_an_error_before_it_is_allocated() {
+        let archive = header_only(WORDS, MAX_COMPONENT_BYTES + 1);
+
+        let error = unpack(&archive).expect_err("101 MiB is the largest real component");
+
+        assert!(
+            matches!(error, SegmenterError::Container { ref detail }
+                if detail.contains(WORDS) && detail.contains("limit")),
+            "{error:?}"
+        );
+    }
 }

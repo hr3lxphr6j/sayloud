@@ -368,6 +368,53 @@ describe('AudioWorker', () => {
 
       expect(events.filter((event) => event.type === 'error')).toEqual([]);
     });
+
+    it('does not adopt audio that a newer command replaced while it decoded', async () => {
+      let finishOld: (info: { durationMs: number; hasTimings: boolean }) => void = () => {};
+      const load = vi.fn((id: string) =>
+        id === 'old'
+          ? new Promise<{ durationMs: number; hasTimings: boolean }>((resolve) => {
+              finishOld = resolve;
+            })
+          : Promise.resolve({ durationMs: 2, hasTimings: false })
+      );
+      const { worker, events } = harness({ player: { load, getCurrentTimeMs: () => 700 } });
+
+      const first = worker.handleCommand(synthesize('old'));
+      await until(() => load.mock.calls.length === 1);
+      await worker.handleCommand(synthesize('new'));
+      finishOld({ durationMs: 1, hasTimings: false });
+      await first;
+      events.length = 0;
+
+      // The player holds `new` now. Reporting the pause against the sentence
+      // whose decode finished last would give the engine a position in audio
+      // that is no longer loaded.
+      await worker.handleCommand({ type: 'pause' });
+      expect(events).toEqual([{ type: 'paused', id: 'new', currentTimeMs: 700 }]);
+    });
+
+    it('stays silent when a superseded decode fails', async () => {
+      let failOld: (error: Error) => void = () => {};
+      const load = vi.fn((id: string) =>
+        id === 'old'
+          ? new Promise<{ durationMs: number; hasTimings: boolean }>((_resolve, reject) => {
+              failOld = reject;
+            })
+          : Promise.resolve({ durationMs: 2, hasTimings: false })
+      );
+      const { worker, events } = harness({ player: { load } });
+
+      const first = worker.handleCommand(synthesize('old'));
+      await until(() => load.mock.calls.length === 1);
+      await worker.handleCommand(synthesize('new'));
+      failOld(new Error('cannot decode'));
+      await first;
+
+      // A superseded sentence that cannot be decoded is not a playback failure:
+      // nobody is waiting for it any more.
+      expect(events.filter((event) => event.type === 'error')).toEqual([]);
+    });
   });
 
   describe('playback commands', () => {
@@ -411,6 +458,47 @@ describe('AudioWorker', () => {
       events.length = 0;
       await worker.handleCommand({ type: 'pause' });
       expect(events).toEqual([]);
+    });
+
+    it('reports no pause for a sentence a newer command superseded', async () => {
+      const provider = fakeProvider();
+      const { worker, events } = harness({ provider, player: { getCurrentTimeMs: () => 850 } });
+      await worker.handleCommand(synthesize('old'));
+
+      // A seek replaced the sentence. Its audio was stopped with it, so a pause
+      // now has no position to report — the old id would be dropped by the
+      // speaker anyway, and the engine would lose the resume point it asked for.
+      vi.mocked(provider.synthesize).mockReturnValue(new Promise<SynthesisResult>(() => {}));
+      void worker.handleCommand(synthesize('new'));
+      await tick();
+      events.length = 0;
+
+      await worker.handleCommand({ type: 'pause' });
+      expect(events).toEqual([]);
+
+      worker.stop();
+    });
+
+    it('keeps the audio a pause arrived in the middle of synthesizing', async () => {
+      const { worker, provider, cache, events } = harness();
+      let finish: (value: SynthesisResult) => void = () => {};
+      vi.mocked(provider.synthesize).mockReturnValueOnce(
+        new Promise<SynthesisResult>((resolve) => {
+          finish = resolve;
+        })
+      );
+
+      const pending = worker.handleCommand(synthesize());
+      await tick();
+      await worker.handleCommand({ type: 'pause' });
+      finish(result());
+      await pending;
+
+      // Pause is deliberately not a supersede: the resuming engine speaks the
+      // same sentence again, and aborting here would throw away a provider call
+      // it is about to pay for a second time. The audio lands in the cache.
+      expect(cache.put).toHaveBeenCalledTimes(1);
+      expect(events.filter((event) => event.type === 'error')).toEqual([]);
     });
 
     it('changes the rate', async () => {

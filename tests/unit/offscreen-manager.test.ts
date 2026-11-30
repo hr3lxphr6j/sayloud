@@ -149,6 +149,25 @@ describe('OffscreenManager.sendCommand', () => {
     expect(delay).toHaveBeenCalledTimes(1);
   });
 
+  it('recreates the document when it disappears between attempts', async () => {
+    // The document was there when the command started, so nothing was created;
+    // Chrome reclaims it before the message lands, and a plain retry would keep
+    // talking to a document that no longer exists.
+    offscreen = fakeOffscreen(true);
+    vi.mocked(offscreen.hasDocument).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    vi.mocked(runtime.runtime.sendMessage)
+      .mockRejectedValueOnce(missingReceiver())
+      .mockResolvedValueOnce({ durationMs: 700, hasTimings: false });
+    manager = new OffscreenManager({ offscreen, runtime: runtime.runtime, delay: async () => {} });
+
+    await expect(manager.sendCommand(SYNTHESIZE)).resolves.toEqual({
+      durationMs: 700,
+      hasTimings: false,
+    });
+    expect(offscreen.createDocument).toHaveBeenCalledTimes(1);
+    expect(runtime.runtime.sendMessage).toHaveBeenCalledTimes(2);
+  });
+
   it('gives up after the last attempt', async () => {
     vi.mocked(runtime.runtime.sendMessage).mockRejectedValue(missingReceiver());
     manager = new OffscreenManager({ offscreen, runtime: runtime.runtime, delay: async () => {} });

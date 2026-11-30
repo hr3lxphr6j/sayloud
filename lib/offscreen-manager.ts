@@ -102,11 +102,11 @@ export class OffscreenManager {
   ): Promise<SynthesizeReply | undefined> {
     if (options.create === false) {
       if (!(await this.offscreen.hasDocument())) return undefined;
-    } else {
-      await this.ensureReady();
+      return this.send(command, false);
     }
 
-    return this.send(command);
+    await this.ensureReady();
+    return this.send(command, true);
   }
 
   private async create(): Promise<void> {
@@ -117,13 +117,34 @@ export class OffscreenManager {
     });
   }
 
-  private async send(command: OffscreenCommand): Promise<SynthesizeReply | undefined> {
+  /**
+   * Send, retrying while a freshly created document is still loading.
+   *
+   * A missing listener is not always "not ready yet": the document that
+   * `hasDocument()` saw can be reclaimed between that check and the message,
+   * and Chrome reports both as the same error. So each retry re-runs
+   * `ensureReady` — re-creating a document that is gone, and doing nothing when
+   * one is there but has not registered its listener yet. `mayCreate` is false
+   * for tidy-up commands, which must never be a reason to start a document.
+   */
+  private async send(
+    command: OffscreenCommand,
+    mayCreate: boolean
+  ): Promise<SynthesizeReply | undefined> {
     for (let attempt = 1; ; attempt++) {
       try {
         return toReply(await this.runtime.sendMessage(command));
       } catch (error) {
         if (attempt >= this.attempts || !isMissingReceiver(error)) throw error;
         await this.delay(RETRY_DELAY_MS);
+        if (mayCreate) {
+          // A creation can lose a race with Chrome's own teardown, and the
+          // attempt below is what tells the truth about delivery; a failure
+          // here must not replace that answer with a creation one.
+          await this.ensureReady().catch((ready: unknown) => {
+            console.warn('[SayLoud] the offscreen document could not be restarted', ready);
+          });
+        }
       }
     }
   }

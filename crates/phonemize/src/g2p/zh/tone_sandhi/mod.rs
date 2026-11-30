@@ -226,11 +226,17 @@ pub struct Plan {
 ///
 /// # Preconditions
 ///
-/// `text` has no character without a reading, and `readings.len()` is the number
-/// of characters in `text`. The pipeline checks both before calling (a character
-/// `pinyin-pro` cannot read is an error there, not a syllable dropped here), and
-/// a violation is a programming error rather than a bad sentence — so it is a
-/// `debug_assert` and not a `Result`.
+/// `text` has no character without a reading, `readings.len()` is the number of
+/// characters in `text`, and `words` covers those characters in non-empty words.
+/// The pipeline derives all three from the same text (a character `pinyin-pro`
+/// cannot read is an error there, not a syllable dropped here), so a violation
+/// is a programming error rather than a bad sentence.
+///
+/// It is not a panic, though: this runs inside the wasm worker, where a panic
+/// takes the page with it, and a caller's bug must cost the sandhi and not the
+/// worker. [`plan`] returns the readings unchanged, one word per character, when
+/// the preconditions do not hold; the `debug_assert`s below then restate the
+/// invariant for the rules that index by it.
 ///
 /// # Order
 ///
@@ -246,6 +252,10 @@ pub fn plan<'a>(
     segmenter: &SegmenterZh,
 ) -> Plan {
     let characters: Vec<char> = text.chars().collect();
+    if !words_and_readings_describe(&characters, words, readings) {
+        return unchanged(readings);
+    }
+
     debug_assert_eq!(
         characters.len(),
         readings.len(),
@@ -286,6 +296,55 @@ pub fn plan<'a>(
 }
 
 // --------------------------------------------------------------- the pipeline
+
+/// Whether `words` and `readings` describe `characters` — the precondition the
+/// rules index against.
+///
+/// Three ways to fail, and each one reaches an index the rules assume is in
+/// range: a reading count that is not the character count, a word of no
+/// characters (every rule reads a word's last character as `length - 1`), and
+/// words that stop short of or run past the text (`Span::word` slices the text
+/// with them).
+fn words_and_readings_describe(
+    characters: &[char],
+    words: &[TaggedWord<'_>],
+    readings: &[Syllable],
+) -> bool {
+    if readings.len() != characters.len() {
+        return false;
+    }
+
+    let mut covered = 0usize;
+    for word in words {
+        if word.length == 0 {
+            return false;
+        }
+        let Some(next) = covered.checked_add(word.length) else {
+            return false;
+        };
+        covered = next;
+    }
+    covered == characters.len()
+}
+
+/// The plan that changes nothing: one syllable per reading, one word per
+/// character.
+///
+/// The answer [`plan`] gives when its inputs do not describe the text. It is a
+/// wrong plan rather than a correct one — nothing here can know the words — but
+/// it is internally consistent: the word lengths sum to the syllables, so the
+/// caller groups what it has and reports the rest by range rather than
+/// panicking.
+fn unchanged(readings: &[Syllable]) -> Plan {
+    Plan {
+        syllables: readings
+            .iter()
+            .map(|reading| reading.as_str().to_string())
+            .collect(),
+        word_char_lengths: vec![1; readings.len()],
+        word_syllable_lengths: vec![1; readings.len()],
+    }
+}
 
 /// One word of the segmentation the rules work on: where it starts, how long it
 /// is, and jieba's tag.

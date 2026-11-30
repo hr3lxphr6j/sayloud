@@ -135,8 +135,8 @@ export class SessionRouter {
     if (continueInBackground) return;
     if (this.activeTabId === null || this.activeTabId === tabId) return;
     if (this.engine.getStatus().phase === 'idle') return;
+    // `pause` emits a status event, and that is what persists it.
     this.engine.pause();
-    this.persist();
   }
 
   private async onCommand(tabId: number, message: unknown): Promise<void> {
@@ -173,13 +173,18 @@ export class SessionRouter {
       console.error('[SayLoud] command failed:', error);
       return;
     }
-    this.persist();
+    // No `persist()` here: every command that changes the session emits a
+    // status event, and `onEngineEvent` persists that. Saving again would write
+    // the same snapshot a second time.
   }
 
   private onEngineEvent(event: EngineEvent): void {
     const tabId = this.activeTabId;
     if (tabId !== null) this.ports.get(tabId)?.postMessage(event);
-    this.persist();
+    // A word is progress inside the sentence, not a position worth surviving a
+    // browser restart: the fast in-memory store keeps it, the durable backup is
+    // left to the sentence changes, pauses, seeks and stops that also emit one.
+    this.persist(event.type !== 'word');
   }
 
   private endSession(): void {
@@ -190,14 +195,14 @@ export class SessionRouter {
   }
 
   /** Fire-and-forget: persistence must never block message routing. */
-  private persist(): void {
+  private persist(durable = true): void {
     const snapshot: SessionSnapshot | null = this.engine.getSnapshot();
     // A null snapshot means "nothing to save", which is also what forgetting a
     // session looks like. Only an idle engine justifies forgetting: a paused
     // one without sentences is waiting for its reader to send them back, and
     // the stored snapshot is the only record of where that session was.
     if (snapshot === null && this.engine.getStatus().phase !== 'idle') return;
-    void this.snapshots.save(snapshot).catch(() => {
+    void this.snapshots.save(snapshot, { durable }).catch(() => {
       // Losing a snapshot only costs a resume position, never playback.
     });
   }

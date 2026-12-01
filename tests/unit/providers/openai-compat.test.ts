@@ -578,13 +578,73 @@ describe('error mapping', () => {
 
 describe('validate', () => {
   it('resolves when a probe synthesis succeeds', async () => {
-    server.use(http.post(SPEECH, () => audioResponse([1])));
+    server.use(
+      // A server with no voice list: the probe falls back to `alloy`.
+      http.get(VOICES, () => HttpResponse.json({ error: { code: 'not_found' } }, { status: 404 })),
+      http.post(SPEECH, () => audioResponse([1]))
+    );
 
     await expect(provider.validate(config(), signal)).resolves.toBeUndefined();
   });
 
+  it('probes with the voice the user configured', async () => {
+    // `alloy` is OpenAI's voice; a Kokoro-FastAPI server does not have it, so a
+    // probe that hard-codes it reports a voice error for a working server.
+    let probed: unknown;
+    server.use(
+      http.post(SPEECH, async ({ request }) => {
+        const body = (await request.json()) as { voice?: string };
+        probed = body.voice;
+        return body.voice === 'alloy'
+          ? HttpResponse.json({ error: { code: 'voice_not_found' } }, { status: 400 })
+          : audioResponse([1]);
+      })
+    );
+
+    await provider.validate(config({ voices: [{ id: 'af_alloy', name: 'Alloy' }] }), signal);
+
+    expect(probed).toBe('af_alloy');
+  });
+
+  it('probes with the first voice the server lists when none is configured', async () => {
+    let probed: unknown;
+    server.use(
+      http.get(VOICES, () => HttpResponse.json({ voices: ['af_alloy', 'am_adam'] })),
+      http.post(SPEECH, async ({ request }) => {
+        const body = (await request.json()) as { voice?: string };
+        probed = body.voice;
+        return body.voice === 'alloy'
+          ? HttpResponse.json({ error: { code: 'voice_not_found' } }, { status: 400 })
+          : audioResponse([1]);
+      })
+    );
+
+    await provider.validate(config(), signal);
+
+    expect(probed).toBe('af_alloy');
+  });
+
+  it('falls back to alloy for a server that has no voice list', async () => {
+    // OpenAI itself has no `/audio/voices`, and its speech endpoint does have
+    // `alloy` — the fallback is what keeps the probe working there.
+    let probed: unknown;
+    server.use(
+      http.get(VOICES, () => HttpResponse.json({ error: { code: 'not_found' } }, { status: 404 })),
+      http.post(SPEECH, async ({ request }) => {
+        const body = (await request.json()) as { voice?: string };
+        probed = body.voice;
+        return audioResponse([1]);
+      })
+    );
+
+    await provider.validate(config(), signal);
+
+    expect(probed).toBe('alloy');
+  });
+
   it('rejects when the key is refused', async () => {
     server.use(
+      http.get(VOICES, () => HttpResponse.json({ error: { code: 'not_found' } }, { status: 404 })),
       http.post(SPEECH, () =>
         HttpResponse.json({ error: { code: 'invalid_api_key' } }, { status: 401 })
       )

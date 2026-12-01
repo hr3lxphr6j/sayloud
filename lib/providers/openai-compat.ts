@@ -154,9 +154,32 @@ export class OpenAiCompatProvider implements Provider {
     };
   }
 
-  /** Verify the server and key by synthesizing two characters. */
+  /**
+   * Verify the server and key by synthesizing two characters.
+   *
+   * The probe has to name a voice the server actually has. `alloy` belongs to
+   * OpenAI, and a compatible server need not carry it — Kokoro-FastAPI has
+   * `af_alloy` and its own list — so a hard-coded voice reports a voice error
+   * for a server that works.
+   */
   async validate(config: ProviderConfig, signal: AbortSignal): Promise<void> {
-    await this.synthesize({ text: VALIDATION_PROBE_TEXT, voiceId: '', signal }, config);
+    const voiceId = await this.probeVoice(config, signal);
+    await this.synthesize({ text: VALIDATION_PROBE_TEXT, voiceId, signal }, config);
+  }
+
+  /**
+   * A voice the validation probe can use.
+   *
+   * The user's own list comes first, since it is what the picker offers. With
+   * no configured voices, the server is asked for its own; `alloy` remains the
+   * last resort, for OpenAI itself, which publishes no voice list.
+   */
+  private async probeVoice(config: ProviderConfig, signal: AbortSignal): Promise<string> {
+    const configured = requireConfig(config, 'openai-compat').voices?.[0]?.id;
+    if (configured) return configured;
+
+    const listed = await this.listVoices(config, signal);
+    return listed[0]?.id ?? DEFAULT_VOICE;
   }
 
   /**

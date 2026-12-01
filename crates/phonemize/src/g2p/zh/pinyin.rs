@@ -175,8 +175,12 @@ fn split_reading(syllable: &str) -> (&str, Option<u8>) {
 /// the JavaScript looks up is `z`, and this reports `z` too.
 fn split_tone_marker(syllable: &str) -> (&str, Option<u8>) {
     match syllable.char_indices().next_back() {
-        // `to_digit` rather than `is_ascii_digit`, because it is `Number`'s rule
-        // being reproduced: `Number('٣')` is 3, and so is this.
+        // `to_digit(10)` accepts exactly the ASCII digits `is_ascii_digit`
+        // would, and returns the tone in one step. **It is not `Number`'s
+        // rule**: `Number('٣')` is 3, `'٣'.to_digit(10)` is `None`, so a
+        // non-ASCII digit after the syllable is peeled from the name but yields
+        // no tone. The pinyin tables spell tones with ASCII digits only, so
+        // every syllable that reaches here agrees with the JavaScript.
         Some((index, last)) => (
             &syllable[..index],
             last.to_digit(10).map(|digit| digit as u8),

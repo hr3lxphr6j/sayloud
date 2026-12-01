@@ -35,26 +35,13 @@
 //!   text — an emoji sequence, an ideographic variation — and removing them
 //!   would change what the page shows and what a highlight covers.
 
-use std::borrow::Cow;
-
 use crate::provenance::SpannedText;
 use crate::tn::Lang;
 
-/// The text with the characters no reader can pronounce replaced by ones it can.
+/// The fold, keeping track of where each character came from.
 ///
-/// Borrowed when there is nothing to change: this runs once per sentence, and a
-/// sentence of ordinary prose should not pay for an allocation.
-pub fn fold(text: &str, lang: Lang) -> Cow<'_, str> {
-    if text.is_empty() || !needs_fold(text) {
-        return Cow::Borrowed(text);
-    }
-    Cow::Owned(fold_owned(text, lang))
-}
-
-/// [`fold`], keeping track of where each character came from.
-///
-/// The identity fast path is the same one [`fold`] has: a sentence of ordinary
-/// prose pays nothing, and its characters came from themselves.
+/// The identity fast path is what a sentence of ordinary prose takes: it pays no
+/// allocation, and its characters came from themselves.
 pub fn fold_spanned(text: &str, lang: Lang) -> SpannedText {
     if text.is_empty() || !needs_fold(text) {
         return SpannedText::identity(text);
@@ -62,7 +49,7 @@ pub fn fold_spanned(text: &str, lang: Lang) -> SpannedText {
     fold_owned_spanned(text, lang)
 }
 
-/// Whether [`fold`] would change this text.
+/// Whether the fold would change this text.
 ///
 /// A scan rather than a dry run: the whitespace test is the only one that looks
 /// at neighbours, and a text that starts or ends with a space, or holds a run of
@@ -123,10 +110,6 @@ fn is_trigger(ch: char, previous: Option<char>, next: Option<char>) -> bool {
                 | '\u{2116}' | '\u{2121}' | '\u{3231}' | '\u{3232}'   // № ℡ ㈱ ㈲
         ),
     }
-}
-
-fn fold_owned(text: &str, lang: Lang) -> String {
-    fold_owned_spanned(text, lang).into_text()
 }
 
 /// The fold's output, recording what each emitted character came from.
@@ -495,9 +478,11 @@ fn compose_kana(base: char, mark: char) -> Option<char> {
         ('ヘ', true) => 'ベ',
         ('ホ', true) => 'ボ',
         ('ウ', true) => 'ヴ',
+        // The half-width set has no ヰ/ヱ (U+FF66..U+FF9D stops at ヲ and ン),
+        // so `halfwidth_kana` cannot produce the bases those voiced forms would
+        // need. Their full-width forms are reachable as ordinary input and are
+        // left alone by the fold.
         ('ワ', true) => 'ヷ',
-        ('ヰ', true) => 'ヸ',
-        ('ヱ', true) => 'ヹ',
         ('ヲ', true) => 'ヺ',
         ('ハ', false) => 'パ',
         ('ヒ', false) => 'ピ',
@@ -513,7 +498,7 @@ mod tests {
     use super::*;
 
     fn folded(text: &str, lang: Lang) -> String {
-        fold(text, lang).into_owned()
+        fold_spanned(text, lang).into_text()
     }
 
     #[test]
@@ -589,11 +574,11 @@ mod tests {
     #[test]
     fn leaves_the_per_language_folds_alone() {
         for text in ["ＡＢＣ", "１２３", "，", "．", "™", "½"] {
-            assert_eq!(fold(text, Lang::En), text, "{text:?} must survive");
+            assert_eq!(folded(text, Lang::En), text, "{text:?} must survive");
         }
         // Joiners and variation selectors are displayed text.
         assert_eq!(
-            fold("\u{200d}\u{200c}\u{fe0f}", Lang::En),
+            folded("\u{200d}\u{200c}\u{fe0f}", Lang::En),
             "\u{200d}\u{200c}\u{fe0f}"
         );
     }
@@ -630,8 +615,8 @@ mod tests {
             ("x²", Lang::Zh),
         ];
         for (text, lang) in cases {
-            let once = fold(text, lang).into_owned();
-            let twice = fold(&once, lang).into_owned();
+            let once = folded(text, lang);
+            let twice = folded(&once, lang);
             assert_eq!(once, twice, "{text:?}");
         }
     }

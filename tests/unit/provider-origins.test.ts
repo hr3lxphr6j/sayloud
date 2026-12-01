@@ -31,6 +31,16 @@ describe('requiredOrigins', () => {
     ).toEqual(['https://openspeech.bytedance.com/*']);
   });
 
+  it('asks for nothing when the baseUrl cannot be parsed', () => {
+    // A stored or half-typed URL is not something Chrome could match against
+    // the manifest either. Returning nothing keeps the caller on its feet: the
+    // request goes out and fails with the provider's own message, rather than
+    // the click handler throwing while it asks for the grant.
+    expect(requiredOrigins({ provider: 'volcengine', apiKey: 'k', baseUrl: 'not a url' })).toEqual(
+      []
+    );
+  });
+
   it('asks for nothing for services that answer the CORS preflight', () => {
     expect(requiredOrigins({ provider: 'dashscope', apiKey: 'k' })).toEqual([]);
     expect(
@@ -67,6 +77,18 @@ describe('requestProviderAccess', () => {
     ).resolves.toBe(true);
     expect(request).not.toHaveBeenCalled();
   });
+
+  it('does not reject a click whose baseUrl is malformed', async () => {
+    const request = vi.fn(() => Promise.resolve(true));
+
+    await expect(
+      requestProviderAccess(
+        { provider: 'volcengine', apiKey: 'k', baseUrl: 'not a url' },
+        { request }
+      )
+    ).resolves.toBe(true);
+    expect(request).not.toHaveBeenCalled();
+  });
 });
 
 describe('hasProviderAccess', () => {
@@ -86,6 +108,19 @@ describe('hasProviderAccess', () => {
       hasProviderAccess({ provider: 'volcengine', apiKey: 'k' }, { request: vi.fn(), contains })
     ).resolves.toBe(true);
     expect(contains).toHaveBeenCalledWith({ origins: ['https://openspeech.bytedance.com/*'] });
+  });
+
+  it('needs no grant for a config whose baseUrl cannot be parsed', async () => {
+    // There is no host to ask about, and the config cannot reach one either.
+    const contains = vi.fn(() => Promise.resolve(false));
+
+    await expect(
+      hasProviderAccess(
+        { provider: 'volcengine', apiKey: 'k', baseUrl: 'not a url' },
+        { request: vi.fn(), contains }
+      )
+    ).resolves.toBe(true);
+    expect(contains).not.toHaveBeenCalled();
   });
 
   it('reports no access when there is no way to ask', async () => {

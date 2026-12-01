@@ -1248,7 +1248,10 @@ describe('CacheManager.computeKey', () => {
     expect(first).not.toBe(second);
   });
 
-  it('ignores an Azure region, which does not change the audio', async () => {
+  it('separates two Azure regions', async () => {
+    // Added when the region entered the identity: it selects the endpoint the
+    // request goes to, and the voices a resource offers are region-scoped.
+    // (The old key ignored it; Azure clips cached before this change miss once.)
     const azure = (region: string): ProviderConfig => ({
       provider: 'azure',
       subscriptionKey: 'k',
@@ -1258,7 +1261,79 @@ describe('CacheManager.computeKey', () => {
     const first = await cache.computeKey({ text: 'hi', voiceId: 'v', config: azure('eastasia') });
     const second = await cache.computeKey({ text: 'hi', voiceId: 'v', config: azure('westus') });
 
-    expect(first).toBe(second);
+    expect(first).not.toBe(second);
+  });
+});
+
+describe('CacheManager.computeKey and the endpoint', () => {
+  let cache: CacheManager;
+
+  beforeEach(() => {
+    cache = new CacheManager({ factory: memoryFactory(), dbName: 'test-cache' });
+  });
+
+  it('keeps the key of a config that never touched the base URL', async () => {
+    // These digests are what the identity produced before a custom host was
+    // folded in. Every clip already in a user's cache is stored under them, so
+    // a default config has to keep hashing to the same key — the field is only
+    // added when the URL points somewhere other than the provider's own host.
+    const keys = {
+      dashscope: await cache.computeKey({
+        text: 'hi',
+        voiceId: 'v',
+        config: { provider: 'dashscope', apiKey: 'k', model: 'cosyvoice-v3-flash' },
+      }),
+      volcengine: await cache.computeKey({
+        text: 'hi',
+        voiceId: 'v',
+        config: { provider: 'volcengine', apiKey: 'k', resourceId: 'seed-tts-1.0' },
+      }),
+      elevenlabs: await cache.computeKey({
+        text: 'hi',
+        voiceId: 'v',
+        config: { provider: 'elevenlabs', apiKey: 'k', model: 'eleven_multilingual_v2' },
+      }),
+    };
+
+    expect(keys).toEqual({
+      dashscope: 'd85cc86fc7291b4c79b48178297cb61397695a2625a7f77009f5547824d14421',
+      volcengine: 'adec6ff4ac2bae5453b139669bfeed2d0e4756961cb9cc93be53db6c2a245289',
+      elevenlabs: 'f25d6c123be137c7f3802972949fa5007e882867e65a2121cc77c426cb5799e6',
+    });
+  });
+
+  it('keeps the key when the base URL is written out as the provider default', async () => {
+    const plain = await cache.computeKey({
+      text: 'hi',
+      voiceId: 'v',
+      config: { provider: 'elevenlabs', apiKey: 'k' },
+    });
+    const explicit = await cache.computeKey({
+      text: 'hi',
+      voiceId: 'v',
+      config: { provider: 'elevenlabs', apiKey: 'k', baseUrl: 'https://api.elevenlabs.io' },
+    });
+
+    expect(explicit).toBe(plain);
+  });
+
+  it.each([
+    ['volcengine', { provider: 'volcengine', apiKey: 'k' }],
+    ['dashscope', { provider: 'dashscope', apiKey: 'k' }],
+    ['elevenlabs', { provider: 'elevenlabs', apiKey: 'k' }],
+  ] as const)('separates two %s proxies', async (_name, config) => {
+    const first = await cache.computeKey({
+      text: 'hi',
+      voiceId: 'v',
+      config: { ...config, baseUrl: 'https://proxy-a.example.com' },
+    });
+    const second = await cache.computeKey({
+      text: 'hi',
+      voiceId: 'v',
+      config: { ...config, baseUrl: 'https://proxy-b.example.com' },
+    });
+
+    expect(first).not.toBe(second);
   });
 });
 

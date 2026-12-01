@@ -91,7 +91,7 @@ pub fn map_punctuation(text: &str) -> String {
 ///
 /// Every key is a single character, so the per-character mapping is the chained
 /// replaces it mirrors — no ordering hazard, and the origins stay right.
-pub fn map_punctuation_spanned(text: SpannedText) -> SpannedText {
+pub(crate) fn map_punctuation_spanned(text: SpannedText) -> SpannedText {
     let mut text = text;
     text.map_chars(|ch| match ch {
         '、' => Emitted::Str(", "),
@@ -193,7 +193,7 @@ pub fn split_runs(text: &str) -> Vec<ZhRun> {
 }
 
 /// [`split_runs`], with each run's position in the text.
-pub fn split_runs_spanned(text: &SpannedText) -> Vec<SpannedZhRun> {
+pub(crate) fn split_runs_spanned(text: &SpannedText) -> Vec<SpannedZhRun> {
     let mut runs: Vec<SpannedZhRun> = Vec::new();
 
     for (index, character) in text.text().chars().enumerate() {

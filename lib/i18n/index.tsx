@@ -34,12 +34,15 @@ const CATALOGUES: Record<Lang, Record<MessageKey, string>> = { en, ja, 'zh-CN': 
  * The language a browser language tag asks for, or `null` when none does.
  *
  * Only the primary subtag is read, so `ja`, `ja-JP` and `JA-jp` all land in the
- * same place — the catalogues are not regional. `zh` is the exception worth
- * naming: Simplified is what the catalogue holds, so Traditional and the
- * region-less tag both map to it rather than falling through to English.
+ * same place — the catalogues are not regional. Both separators are accepted:
+ * BCP 47 spells the subtags with a hyphen, but the same tag reaches this code
+ * as `zh_CN` from settings stores and test harnesses that use the POSIX form.
+ * `zh` is the exception worth naming: Simplified is what the catalogue holds,
+ * so Traditional and the region-less tag both map to it rather than falling
+ * through to English.
  */
 function localeFrom(tag: string): Lang | null {
-  const primary = tag.toLowerCase().split('-')[0];
+  const primary = tag.toLowerCase().split(/[-_]/)[0];
   if (primary === 'zh') return 'zh-CN';
   if (primary === 'ja') return 'ja';
   if (primary === 'en') return 'en';
@@ -52,10 +55,33 @@ function localeFrom(tag: string): Lang | null {
  * `auto` means "whatever the browser is set to", and is the only case where the
  * browser is consulted at all: an explicit choice wins over it, so switching to
  * English on a Chinese machine sticks.
+ *
+ * `browserLang` is the ordered preference list (`navigator.languages`); a
+ * single tag is the shorthand for a list of one. The first tag with a
+ * catalogue wins rather than simply the first tag: a browser set to French and
+ * then Japanese should read Japanese, not fall through to English because
+ * French happens to come first.
  */
-export function resolveLang(setting: UiLang, browserLang: string): Lang {
+export function resolveLang(setting: UiLang, browserLang: string | readonly string[]): Lang {
   if (setting !== 'auto') return setting;
-  return localeFrom(browserLang) ?? 'en';
+
+  const tags = typeof browserLang === 'string' ? [browserLang] : browserLang;
+  for (const tag of tags) {
+    const lang = localeFrom(tag);
+    if (lang !== null) return lang;
+  }
+  return 'en';
+}
+
+/**
+ * The language tags this browser asks for, in its own order of preference.
+ *
+ * `navigator.language` is defined as the first entry of `navigator.languages`,
+ * and kept as the fallback for an engine that reports the list as empty.
+ */
+export function browserLanguages(): readonly string[] {
+  const languages = navigator.languages;
+  return languages !== undefined && languages.length > 0 ? languages : [navigator.language];
 }
 
 /** A translator for one language. Pure, so it can be passed into anything. */
@@ -166,5 +192,5 @@ export function useUiLanguage(settings?: SettingsStore): UiLanguage {
     [settings]
   );
 
-  return { uiLang, lang: resolveLang(uiLang, navigator.language), setUiLang };
+  return { uiLang, lang: resolveLang(uiLang, browserLanguages()), setUiLang };
 }

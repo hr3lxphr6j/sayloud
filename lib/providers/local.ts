@@ -10,7 +10,8 @@
  * - there are no credentials, so `validate` checks a *download* rather than a
  *   key;
  * - the voices are a static table, so `listVoices` never touches the network;
- * - synthesis is inference, so `concurrency` is 1 and there are no timings.
+ * - synthesis is inference, so `concurrency` is 1; the timestamped model reports
+ *   word timings, so `capabilities` answers `exact`.
  *
  * **The engine is injected, not imported.** The offscreen document supplies it,
  * and nothing else does: `WorkerLocalEngine` starts a worker whose chunk

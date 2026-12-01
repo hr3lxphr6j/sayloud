@@ -37,8 +37,10 @@ pub struct PhonemizeResult {
     ///
     /// `None` means "no timings for this sentence" and the engine falls back to
     /// its per-sentence highlight. The pipelines return it for the words whose
-    /// phonemes they can trace to the input; a sentence whose numerals the
-    /// WeText engine rewrote loses all of them, because the rewrite is opaque.
+    /// phonemes they can trace to the input. A WeText rewrite is not opaque to
+    /// this: `SpannedText::aligned` matches the verbatim characters around it,
+    /// so only a word containing one of the engine's own characters loses its
+    /// span.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spans: Option<Vec<PhonemeSpan>>,
     /// Runs of text that produced no phonemes, one message each.

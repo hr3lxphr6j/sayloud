@@ -52,11 +52,24 @@ export interface PermissionsApi {
  * Chrome only grants origins the manifest declares, and asking for an
  * undeclared one rejects. Such an endpoint falls back to CORS, which is what
  * every other provider already relies on.
+ *
+ * Returns nothing as well when the `baseUrl` cannot be parsed. That value
+ * cannot reach a host at all, so there is no origin to ask about; treating it
+ * as "nothing to do" keeps the question total, which matters because the
+ * answer is read inside a click handler — a throw there escapes before the
+ * request can fail with the provider's own message.
  */
 export function requiredOrigins(config: ProviderConfig): string[] {
   if (config.provider !== 'volcengine') return [];
-  const origin = new URL(config.baseUrl || VOLCENGINE_BASE_URL).origin;
-  return origin === DECLARED_ORIGIN ? [originPattern(origin)] : [];
+
+  let origin: string;
+  try {
+    origin = new URL(config.baseUrl || VOLCENGINE_BASE_URL).origin;
+  } catch {
+    return [];
+  }
+
+  return origin === DECLARED_ORIGIN ? [`${origin}/*`] : [];
 }
 
 /**
@@ -102,8 +115,4 @@ export async function hasProviderAccess(
   } catch {
     return false;
   }
-}
-
-function originPattern(url: string): string {
-  return `${new URL(url).origin}/*`;
 }

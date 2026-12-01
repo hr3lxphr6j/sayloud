@@ -144,7 +144,12 @@ function alignSequentialWords(
   const spans: Span[] = [];
   let cursor = 0;
   for (const word of words) {
-    if (word.text.length === 0) return undefined;
+    // An empty token cannot be located anywhere, which is the same situation as
+    // a word the provider normalized: skip it and keep the rest. (It would also
+    // produce a zero-length span that `finalize` drops, so this is the same
+    // answer arrived at earlier.) The numeric checks below stay rejections:
+    // an unusable clock makes every remaining span a guess.
+    if (word.text.length === 0) continue;
     // A word that ends before it starts means the provider's clock is not
     // usable; clamping it would fabricate a highlight.
     if (!Number.isFinite(word.startMs) || !Number.isFinite(word.endMs)) return undefined;
@@ -171,7 +176,7 @@ function alignSequentialWords(
  * 1:1 and the merge is exact. Providers commonly align against *normalized*
  * text instead (ElevenLabs expands "5" to "five"), so in that case the
  * segmented words are located in the sentence by text, exactly as
- * `sequential-words` does — and rejected when they do not appear.
+ * `sequential-words` does — and skipped when they do not appear.
  *
  * Word boundaries come from `Intl.Segmenter`, which handles CJK dictionary
  * segmentation; without it there is no faithful way to merge, so alignment

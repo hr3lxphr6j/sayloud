@@ -8,8 +8,9 @@
 //! so a text that carries, per character, the UTF-16 range it came from can be
 //! transformed and still answer that question. The one transform that cannot is
 //! the WeText engine ([`crate::tn`]), which rewrites whole spans (`123` →
-//! `one hundred twenty three`) opaquely; the pipelines drop spans for a
-//! sentence the engine changed rather than guess.
+//! `one hundred twenty three`) opaquely; [`SpannedText::aligned`] recovers the
+//! verbatim parts by character, and only a word containing one of the engine's
+//! own characters loses its span.
 //!
 //! Ranges are UTF-16 code units, not Rust `char` indices, because what slices
 //! with them is JavaScript: `sentence.slice(charStart, charEnd)` is the
@@ -18,15 +19,12 @@
 /// What one input character becomes under [`SpannedText::map_chars`].
 ///
 /// The heap-free form of the `Vec<char>` a per-character rewrite used to build:
-/// "nothing" (a dropped character), "itself", or a short static string (`, ` for
-/// a punctuation mark). It implements [`IntoIterator`], so a rewrite whose output
-/// is not one of these can still return a `Vec` — [`crate::pipeline`]'s digit
-/// spelling does, because it formats a number — but the maps that run on every
-/// sentence build no collection per character.
+/// "itself", or a short static string (`, ` for a punctuation mark). A rewrite
+/// that drops a character returns an empty `Vec` instead, which costs the
+/// allocation it always did; the maps that run on every sentence build no
+/// collection per character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Emitted {
-    /// The character disappears.
-    Nothing,
     /// The character is kept unchanged.
     One(char),
     /// The character becomes a short static string.
@@ -39,7 +37,6 @@ impl IntoIterator for Emitted {
 
     fn into_iter(self) -> EmittedChars {
         match self {
-            Emitted::Nothing => EmittedChars::Empty,
             Emitted::One(ch) => EmittedChars::One(Some(ch)),
             Emitted::Str(text) => EmittedChars::Str(text.chars()),
         }
@@ -49,7 +46,6 @@ impl IntoIterator for Emitted {
 /// The iterator [`Emitted`] becomes, over the stack rather than the heap.
 #[derive(Debug, Clone)]
 pub enum EmittedChars {
-    Empty,
     One(Option<char>),
     Str(std::str::Chars<'static>),
 }
@@ -59,7 +55,6 @@ impl Iterator for EmittedChars {
 
     fn next(&mut self) -> Option<char> {
         match self {
-            EmittedChars::Empty => None,
             EmittedChars::One(ch) => ch.take(),
             EmittedChars::Str(chars) => chars.next(),
         }
@@ -67,7 +62,6 @@ impl Iterator for EmittedChars {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
-            EmittedChars::Empty => (0, Some(0)),
             EmittedChars::One(Some(_)) => (1, Some(1)),
             EmittedChars::One(None) => (0, Some(0)),
             EmittedChars::Str(chars) => chars.size_hint(),
@@ -243,7 +237,20 @@ impl SpannedText {
     ///
     /// Not `pub fn identity`'s job — that is the "came from itself" case. This
     /// is what a context-sensitive rewrite (the canonical fold) hands back.
+    ///
+    /// `origin` has one entry per character of `text`, and the one caller
+    /// (`canonical::fold_owned_spanned`) builds both in the same loop, so a
+    /// mismatch is a caller bug rather than input. The check is a
+    /// `debug_assert` rather than a `Result`: release wasm (where a panic would
+    /// take the worker down) compiles it out, and the caller has no error path
+    /// to take — the fold cannot fail. Keeping the signature infallible also
+    /// means the constructor cannot tempt its caller into an `unwrap`.
     pub fn from_parts(text: String, origin: Vec<(u32, u32)>, input_utf16_len: u32) -> Self {
+        debug_assert_eq!(
+            text.chars().count(),
+            origin.len(),
+            "from_parts needs one origin per character"
+        );
         Self {
             text,
             origin: origin.into_iter().map(Some).collect(),
@@ -309,21 +316,6 @@ impl SpannedText {
             for emitted in replace(ch) {
                 text.push(emitted);
                 origin.push(source);
-            }
-        }
-        self.text = text;
-        self.origin = origin;
-    }
-
-    /// Drop the characters the predicate rejects, keeping the rest's origins.
-    pub fn retain(&mut self, keep: impl Fn(char) -> bool) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut text = String::with_capacity(self.text.len());
-        let mut origin = Vec::with_capacity(self.origin.len());
-        for (ch, source) in chars.into_iter().zip(self.origin.iter()) {
-            if keep(ch) {
-                text.push(ch);
-                origin.push(*source);
             }
         }
         self.text = text;
@@ -421,7 +413,14 @@ mod tests {
     #[test]
     fn dropped_characters_between_two_words_belong_to_the_earlier_word() {
         let mut spanned = SpannedText::identity("a\u{200b}b");
-        spanned.retain(|ch| ch != '\u{200b}');
+        // The empty `Vec` is the drop arm: `map_chars` takes any `IntoIterator`.
+        spanned.map_chars(|ch| {
+            if ch == '\u{200b}' {
+                Vec::new()
+            } else {
+                vec![ch]
+            }
+        });
         // "ab": 'a' (0..1), 'b' (2..3). One word over both reaches the whole.
         let (start, end) = spanned.char_range(0, 2).expect("traceable");
         assert_eq!((start, end), (0, 3));

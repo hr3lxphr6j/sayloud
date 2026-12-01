@@ -18,9 +18,10 @@
  * 1024². On-device model files get `formatDecimalBytes` instead.
  */
 export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
+  const size = usableBytes(bytes);
+  if (size < 1024) return `${Math.round(size)} B`;
 
-  const [value, unit] = bytes < 1024 * 1024 ? [bytes / 1024, 'KB'] : [bytes / (1024 * 1024), 'MB'];
+  const [value, unit] = size < 1024 * 1024 ? [size / 1024, 'KB'] : [size / (1024 * 1024), 'MB'];
 
   return `${trimDecimal(value)} ${unit}`;
 }
@@ -35,11 +36,24 @@ export function formatBytes(bytes: number): string {
  * The settings panel shows the same decimal figures the repository quotes.
  */
 export function formatDecimalBytes(bytes: number): string {
-  if (bytes < 1000) return `${Math.max(0, Math.round(bytes))} B`;
+  const size = usableBytes(bytes);
+  if (size < 1000) return `${Math.round(size)} B`;
 
-  const [value, unit] = bytes < 1_000_000 ? [bytes / 1000, 'KB'] : [bytes / 1_000_000, 'MB'];
+  const [value, unit] = size < 1_000_000 ? [size / 1000, 'KB'] : [size / 1_000_000, 'MB'];
 
   return `${trimDecimal(value)} ${unit}`;
+}
+
+/**
+ * A byte count as a readable number: non-negative and finite, or nothing.
+ *
+ * `NaN` and `Infinity` reach here from a measurement that never completed (an
+ * empty sum, a store that could not be read). No unit makes them a size, and
+ * printing `NaN MB` at the user is worse than printing the empty measurement
+ * the number really is.
+ */
+function usableBytes(bytes: number): number {
+  return Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
 }
 
 function trimDecimal(value: number): string {

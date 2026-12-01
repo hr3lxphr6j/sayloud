@@ -257,7 +257,14 @@ export class PlaybackEngine {
   }
 
   load(sentences: EngineSentence[], startIndex = 0, rate = 1, resume = false): void {
-    if (this.error !== undefined && isVoiceSelectionError(this.error)) return;
+    // The configuration error outlives the document that exposed it: a voice
+    // selection is a setting, not a property of the page. A reader that loads
+    // afterwards has heard nothing of the error, though, so the refusal is
+    // re-announced rather than silently dropping its sentences.
+    if (this.error !== undefined && isVoiceSelectionError(this.error)) {
+      this.emitStatus();
+      return;
+    }
     this.speaker.stop();
     this.resetTiming();
     this.sentences = [...sentences];

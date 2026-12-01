@@ -11,7 +11,10 @@
  * IndexedDB store that survives it, which is what makes a second read of the
  * same article cheap after Chrome has recycled the document.
  */
+import { DEFAULT_BASE_URL as DASHSCOPE_DEFAULT_URL } from './providers/dashscope';
+import { DEFAULT_BASE_URL as ELEVENLABS_DEFAULT_URL } from './providers/elevenlabs';
 import type { ProviderConfig, SynthesisResult, WordTiming } from './providers/types';
+import { DEFAULT_BASE_URL as VOLCENGINE_DEFAULT_URL } from './providers/volcengine';
 
 /** What identifies one piece of audio. */
 export interface CacheIdentity {
@@ -800,11 +803,18 @@ function audioIdentity(config: ProviderConfig): Record<string, unknown> {
     case 'browser':
       return { lang: config.lang ?? null };
     case 'dashscope':
-      return { model: config.model ?? null, region: config.region ?? null };
+      return {
+        model: config.model ?? null,
+        region: config.region ?? null,
+        ...customBaseUrl(config.baseUrl, DASHSCOPE_DEFAULT_URL),
+      };
     case 'volcengine':
       // The resource id decides both the model version and the billing mode, so
       // there is no separate model to fold in.
-      return { resourceId: config.resourceId ?? null };
+      return {
+        resourceId: config.resourceId ?? null,
+        ...customBaseUrl(config.baseUrl, VOLCENGINE_DEFAULT_URL),
+      };
     case 'openai-compat':
       return {
         baseUrl: config.baseUrl,
@@ -816,9 +826,16 @@ function audioIdentity(config: ProviderConfig): Record<string, unknown> {
         model: config.model ?? null,
         outputFormat: config.outputFormat ?? null,
         voiceSettings: config.voiceSettings ?? null,
+        ...customBaseUrl(config.baseUrl, ELEVENLABS_DEFAULT_URL),
       };
     case 'azure':
+      // The region selects the endpoint the request goes to, and the voices a
+      // resource offers are region-scoped — two regions are not two names for
+      // the same audio. It is in the identity even though that re-keys every
+      // Azure clip cached before this change: the alternative is serving a
+      // voice from one endpoint to a config pointed at another.
       return {
+        region: config.region,
         outputFormat: config.outputFormat ?? null,
         lang: config.lang ?? null,
       };
@@ -838,6 +855,20 @@ function audioIdentity(config: ProviderConfig): Record<string, unknown> {
       return unhandled;
     }
   }
+}
+
+/**
+ * A `baseUrl` that points somewhere other than the provider's own host.
+ *
+ * Only then can it change the audio: another server, with another model or
+ * another voice, answers instead. A config that never touched the field — or
+ * that spells the default out — contributes nothing, which is what keeps its
+ * key (and every clip already cached under it) stable.
+ */
+function customBaseUrl(baseUrl: string | undefined, defaultBaseUrl: string): { baseUrl?: string } {
+  const url = baseUrl?.replace(/\/+$/, '');
+  if (!url || url === defaultBaseUrl.replace(/\/+$/, '')) return {};
+  return { baseUrl: url };
 }
 
 /** JSON with object keys sorted, so key order cannot change the hash. */

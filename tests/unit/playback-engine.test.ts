@@ -215,6 +215,20 @@ describe('PlaybackEngine', () => {
       expect(fake.requests).toHaveLength(0);
     });
 
+    it('re-announces a refusal so a reader that just loaded hears about it', () => {
+      // The refusal is the only answer a fresh reader gets to its `load`. The
+      // reader built after the error was reported — a side panel opened later,
+      // the page reloaded — saw none of the events that carried it, so the
+      // error is what it has to be told, not silence.
+      engine.reportError('no-voice-selected:dashscope');
+      events = [];
+
+      engine.dispatch({ type: 'load', sentences: SENTENCES, startIndex: 0, rate: 1 });
+
+      expect(lastStatus()?.phase).toBe('error');
+      expect(lastStatus()?.error).toBe('no-voice-selected:dashscope');
+    });
+
     it('ignores a reported message that is not one of its own errors', () => {
       // The callers log whatever they caught before calling, so an
       // unrecognised message has already been said out loud. Adopting it here

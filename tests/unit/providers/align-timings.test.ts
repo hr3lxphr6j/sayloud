@@ -320,15 +320,32 @@ describe('alignTimings', () => {
       expect(timings).toBe(undefined);
     });
 
-    it('rejects no words or an empty word', () => {
+    it('rejects an empty word list', () => {
       expect(alignTimings('hi', { kind: 'sequential-words', words: [] }, 100)).toBe(undefined);
-      expect(
-        alignTimings(
-          'hi',
-          { kind: 'sequential-words', words: [{ text: '', startMs: 0, endMs: 50 }] },
-          100
-        )
-      ).toBe(undefined);
+    });
+
+    it('skips an empty word but keeps the words around it', () => {
+      // An empty token is a word that cannot be located anywhere — the same
+      // situation as a word the provider normalized. Dropping the sentence's
+      // whole timing set would lose the highlight for reasons the audio does
+      // not have.
+      const timings = alignTimings(
+        'hi there',
+        {
+          kind: 'sequential-words',
+          words: [
+            { text: '', startMs: 0, endMs: 100 },
+            { text: 'hi', startMs: 100, endMs: 200 },
+            { text: 'there', startMs: 200, endMs: 400 },
+          ],
+        },
+        400
+      );
+
+      expect(timings?.map(({ charStart, charEnd }) => [charStart, charEnd])).toEqual([
+        [0, 2],
+        [3, 8],
+      ]);
     });
 
     it('rejects a clock that runs backwards', () => {

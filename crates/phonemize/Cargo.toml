@@ -20,7 +20,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wasm-bindgen = "0.2"
-# `js_sys::Promise`, for the `ready()` handshake.
+# `js_sys::Error` and `js_sys::Reflect`, for the `code` property on the errors
+# `thrown_error` hands back to JavaScript.
 js-sys = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 # The JS-facing shapes cross the boundary as plain objects, not JSON strings.

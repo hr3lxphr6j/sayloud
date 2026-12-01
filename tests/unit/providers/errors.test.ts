@@ -225,6 +225,19 @@ describe('errorMessage', () => {
     expect(errorMessage({ name: 'TimeoutError' })).toBe('TimeoutError');
   });
 
+  it('keeps the message of an object that has both a name and a message', () => {
+    // Nothing in a service worker guarantees a rejection reason is an Error:
+    // a port message can carry an object with a name and a message. The name
+    // says what kind of failure it was; the message says what happened — and
+    // that is the half a user can act on.
+    expect(errorMessage({ name: 'FetchError', message: 'connect ECONNREFUSED' })).toBe(
+      'connect ECONNREFUSED'
+    );
+    // An empty message has nothing to say, so the name still stands in.
+    expect(errorMessage({ name: 'AbortError', message: '' })).toBe('AbortError');
+    expect(errorMessage({ name: 'AbortError', message: 42 })).toBe('AbortError');
+  });
+
   it('stringifies anything else', () => {
     expect(errorMessage('boom')).toBe('boom');
     expect(errorMessage(42)).toBe('42');

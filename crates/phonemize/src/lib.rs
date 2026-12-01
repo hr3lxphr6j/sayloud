@@ -8,10 +8,10 @@
 //! # The three stages
 //!
 //! [`tn`] normalizes the text — numerals, dates, times, money, abbreviations —
-//! through the vendored WeText grammars, with a hand-written reader per language
-//! as the stand-in for a caller that never called `prepare`. [`g2p`] turns that
-//! text into phonemes: segmentation, readings, the Mandarin tone rules, the kana
-//! table, and the English three-layer reader (CMU dictionary, then NRL 7948
+//! through the vendored WeText grammars; a sentence that needs one and has no
+//! engine is declined rather than read with the numerals missing. [`g2p`] turns
+//! that text into phonemes: segmentation, readings, the Mandarin tone rules, the
+//! kana table, and the English three-layer reader (CMU dictionary, then NRL 7948
 //! rules, then letters). [`pipeline`] is the orchestration — one function per
 //! language, because what a language needs is what differs — and all three end at
 //! [`vocab`], which refuses a phoneme the chosen voice's tokenizer would
@@ -35,12 +35,12 @@ use std::sync::OnceLock;
 
 use wasm_bindgen::prelude::*;
 
-pub mod canonical;
+pub(crate) mod canonical;
 pub mod dictionary;
 pub mod g2p;
 pub mod kana;
 pub mod pipeline;
-pub mod provenance;
+pub(crate) mod provenance;
 pub mod text;
 pub mod tn;
 mod types;
@@ -102,7 +102,9 @@ pub struct Phonemizer {
     /// `prepare` — which is a state `phonemize_en` is written to tolerate, since
     /// English's phonemes need no dictionary at all. Unlike
     /// `japanese`/`chinese` this is not an `Option` a caller can be refused for:
-    /// the numeral reader it replaces is still here as the fallback.
+    /// prose phonemizes with it at `None`. There is no hand-written reader
+    /// behind it, though, so a sentence that needs a numeral and finds no engine
+    /// is declined ([`tn::NoReader::NoEngine`]).
     ///
     /// Held rather than rebuilt for the same reason as the segmenters: parsing
     /// 12 MB of English FST is 52 ms, and a second `prepare` for a different
@@ -177,16 +179,6 @@ impl Phonemizer {
     pub fn finish_loading(&mut self) -> Result<(), JsValue> {
         self.dictionaries.finish().map_err(dictionary_error)?;
         self.build_backends().map_err(backend_error)
-    }
-
-    /// Resolves once the module is usable.
-    ///
-    /// Nothing to wait for yet: the module is usable as soon as wasm-bindgen has
-    /// instantiated it, which the JS `init()` already awaits. Dictionaries are
-    /// loaded later and explicitly, through `prepare()` on the JS side, so this
-    /// stays a resolved promise.
-    pub fn ready(&self) -> js_sys::Promise {
-        js_sys::Promise::resolve(&JsValue::NULL)
     }
 
     /// Text to phonemes, synchronously.
@@ -370,12 +362,12 @@ impl Phonemizer {
     /// loaded.
     ///
     /// The text normalizers are the one exception to "additive": for each of the
-    /// three languages, a missing FST is `None` rather than an error, because the
-    /// numeral reader it replaces is still the fallback. A caller that went
-    /// through `prepare` cannot reach that state — `dictionaries_for` lists every
-    /// FST each language needs and `finish` refuses a partial load — so reaching it
-    /// means a caller that never asked, which is exactly the caller the fallback
-    /// is for.
+    /// three languages, a missing FST is `None` rather than an error. There is no
+    /// hand-written reader behind it, so a sentence that needs a numeral is then
+    /// declined ([`tn::NoReader::NoEngine`]) rather than read without it. A
+    /// caller that went through `prepare` cannot reach that state —
+    /// `dictionaries_for` lists every FST each language needs and `finish`
+    /// refuses a partial load — so reaching it means a caller that never asked.
     fn build_backends(&mut self) -> Result<(), BackendError> {
         if self.japanese.is_none() {
             if let Some(bytes) = self.dictionaries.get(UNIDIC_JA) {
@@ -403,8 +395,9 @@ impl Phonemizer {
         // The FST bytes are **not** consumed after the build the way the two word
         // lists are. `WETEXT_TN_FULL_TO_HALF` is shared: English and Japanese both
         // declare it, and consuming it while building one normalizer would leave
-        // the other's `build_tn` reading `None` and quietly falling back to the
-        // hand-written numeral reader. The whole FST set is ~14 MB against the
+        // the other's `build_tn` reading `None` and leaving that language with no
+        // engine at all (a sentence that needs a numeral is then declined, not
+        // read without it). The whole FST set is ~14 MB against the
         // container's 190, so it is not worth a release order to save it.
         if self.english_tn.is_none() {
             self.english_tn = build_tn(

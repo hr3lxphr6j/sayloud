@@ -116,6 +116,30 @@ describe('resolveLang', () => {
     expect(resolveLang('auto', 'JA-jp')).toBe('ja');
   });
 
+  it('accepts the underscore a POSIX locale uses', () => {
+    // `navigator.language` is BCP 47, which spells the separator as a hyphen,
+    // but the same tag reaches this code from stored settings and test
+    // harnesses written as `zh_CN`. A tag is a tag.
+    expect(resolveLang('auto', 'zh_CN')).toBe('zh-CN');
+    expect(resolveLang('auto', 'JA_jp')).toBe('ja');
+    expect(resolveLang('auto', 'en_US')).toBe('en');
+  });
+
+  it('reads the browser preference list in its own order', () => {
+    // `navigator.languages` is ordered by preference; the first tag with a
+    // catalogue wins. Stopping at the first tag would send a browser set to
+    // French then Japanese to English.
+    expect(resolveLang('auto', ['fr-FR', 'zh-CN'])).toBe('zh-CN');
+    expect(resolveLang('auto', ['fr', 'ja-JP', 'en-US'])).toBe('ja');
+    expect(resolveLang('auto', ['fr', 'de'])).toBe('en');
+    expect(resolveLang('auto', [])).toBe('en');
+  });
+
+  it('ignores the browser preference list when a choice is saved', () => {
+    expect(resolveLang('en', ['ja-JP'])).toBe('en');
+    expect(resolveLang('zh-CN', ['en-US'])).toBe('zh-CN');
+  });
+
   it('prefers a region over a language it has no catalogue for', () => {
     // `zh-Hant` is Traditional, which the Simplified catalogue is not — but
     // falling back to English would be worse for a reader who asked for
@@ -287,6 +311,26 @@ describe('useUiLanguage', () => {
     render(<LanguageProbe />);
 
     expect(screen.getByText('en:auto')).toBeTruthy();
+  });
+
+  it('follows the first supported tag of the browser preference list', () => {
+    // The hook has to hand `resolveLang` the whole list, not just
+    // `navigator.language`: the machine here prefers French and then Japanese,
+    // and Japanese is the one this build can render.
+    const original = Object.getOwnPropertyDescriptor(navigator, 'languages');
+    Object.defineProperty(navigator, 'languages', {
+      configurable: true,
+      get: () => ['fr-FR', 'ja-JP'],
+    });
+
+    try {
+      render(<LanguageProbe />);
+
+      expect(screen.getByText('ja:auto')).toBeTruthy();
+    } finally {
+      if (original) Object.defineProperty(navigator, 'languages', original);
+      else delete (navigator as { languages?: unknown }).languages;
+    }
   });
 
   it('reads the saved choice', async () => {

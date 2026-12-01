@@ -126,16 +126,13 @@ export function SettingsTab({
 /**
  * Whether a stored config still asks for host access.
  *
- * A malformed base URL throws while the origin is parsed. Such a config cannot
- * be used for a request either way; counting it as "needs the grant" is the
- * conservative direction — it keeps access rather than taking it away.
+ * A config with a malformed base URL yields no origins: it cannot reach a host
+ * either way, so it is not a reason to keep the broad grant alive. (The value
+ * never comes from storage in that shape — `parseStoredConfig` drops a URL it
+ * cannot parse — so this is the tail of the form, not a case to design for.)
  */
 function configNeedsHostGrant(config: ProviderConfig): boolean {
-  try {
-    return requiredOrigins(config).length > 0;
-  } catch {
-    return true;
-  }
+  return requiredOrigins(config).length > 0;
 }
 
 interface CacheCardProps {

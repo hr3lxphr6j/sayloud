@@ -390,10 +390,11 @@ export const en = {
   'model.read-failed': 'The downloaded models could not be read.',
   // An update moved the model to a repository that reports word timings, and
   // the old weights are not reusable — different bytes under a different key.
-  'model.updated': 'This model was updated and needs a one-time download of the weights again.',
+  'model.updated':
+    'This model was updated to report word timings, so the weights need a one-time download again.',
   'model.license': 'Licence: {name}',
   'model.voice-count': '{count} voices',
-  'model.timings': 'Sentence highlighting',
+  'model.timings': 'Word highlighting',
 
   'model.storage.title': 'Device and space',
   'model.storage.label': 'Storage used',

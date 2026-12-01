@@ -41,7 +41,7 @@ export const ja: Record<MessageKey, string> = {
   'panel.voice.none': '音声未選択',
   'panel.voice.none-meta': '現在はブラウザの音声で読み上げ',
   'panel.section.session': '読み上げセッション',
-  'panel.sentence-progress': '文 {index}/{total}、速度 {rate}×',
+  'panel.sentence-progress': '文{index}/{total}、速度{rate}×',
   'panel.progress-label': '記事の{percent}%を読み上げ',
   'panel.progress-text': '記事の{percent}%を読み上げました。',
   'panel.nothing-reading':
@@ -96,10 +96,10 @@ export const ja: Record<MessageKey, string> = {
 
   // --- the pdf card ---------------------------------------------------------
   'settings.pdf.title': 'PDF',
-  'settings.interceptPdf': 'PDF を SayLoud で開く',
+  'settings.interceptPdf': 'PDFをSayLoudで開く',
   'settings.interceptPdf.desc':
-    'PDF を Chrome の組み込みビューアではなく SayLoud ビューアで自動的に開きます。閲覧するサイトへのアクセス権が必要です。',
-  'settings.interceptPdf.denied': 'PDF を自動的に開くには、サイトへのアクセス許可が必要です。',
+    'PDFをChromeの組み込みビューアではなくSayLoudビューアで自動的に開きます。閲覧するサイトへのアクセス権が必要です。',
+  'settings.interceptPdf.denied': 'PDFを自動的に開くには、サイトへのアクセス許可が必要です。',
 
   // --- the about line -------------------------------------------------------
   'settings.about.line': 'SayLoud {version} · MIT · 音声は設定したサービスにのみ送信されます。',
@@ -344,12 +344,12 @@ export const ja: Record<MessageKey, string> = {
   'pdf.sidebar.empty': '目次はありません',
   'pdf.sidebar.toggle': 'サムネイルを表示',
   'pdf.sidebar.resize': 'サイドバーの幅を調整',
-  'pdf.download': 'PDF をダウンロード',
+  'pdf.download': 'PDFをダウンロード',
   'pdf.fit-width': '幅に合わせる',
   'pdf.page.previous': '前のページ',
   'pdf.page.next': '次のページ',
   // 数字の前に何も置かないので、`{page}` の手前は空になる。
-  'pdf.page.label': '{page} / {total} ページ',
+  'pdf.page.label': '{page} / {total}ページ',
 
   // --- the caption window ---------------------------------------------------
   'caption.counter': '文{index}/{total}',
@@ -391,10 +391,11 @@ export const ja: Record<MessageKey, string> = {
   'model.download-failed': 'ダウンロードに失敗しました。接続を確認してください。',
   'model.download-cancelled': 'ダウンロードがキャンセルされました。',
   'model.read-failed': 'ダウンロードされたモデルを読み取れませんでした。',
-  'model.updated': 'このモデルは更新されました。モデルファイルの再ダウンロード（1 回）が必要です。',
+  'model.updated':
+    'このモデルは単語のハイライトに対応する版に更新されました。モデルファイルの再ダウンロード（1回）が必要です。',
   'model.license': 'ライセンス：{name}',
   'model.voice-count': '{count}個の音声',
-  'model.timings': '文のハイライト',
+  'model.timings': '単語のハイライト',
 
   'model.storage.title': 'デバイスとストレージ',
   'model.storage.label': 'ストレージ使用量',

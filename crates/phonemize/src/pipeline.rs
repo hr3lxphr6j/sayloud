@@ -8,11 +8,12 @@
 //! the same too — see [`phonemize_ja`].
 //!
 //! All three share one step: [`crate::tn::normalize`] runs the vendored WeText
-//! engine when one was built, the language's hand-written reader when one was not
-//! and it has one, and declines the sentence when it has neither (English, whose
-//! reader was removed — see `crate::tn::Lang::reader`). What is left
-//! language-specific about it is *where* in the sequence it runs — which is the
-//! caller's business and not the step's.
+//! engine on the sentences that need it. There is no hand-written reader for any
+//! of the three languages, so when no engine was built — or the engine fails on
+//! a sentence — the sentence is declined ([`crate::tn::NoReader`]) rather than
+//! read with its numerals missing. What is left language-specific about it is
+//! *where* in the sequence it runs — which is the caller's business and not the
+//! step's.
 
 use std::borrow::Cow;
 use std::iter::once;
@@ -506,14 +507,14 @@ pub fn phonemize_ja(
 /// about.** The reader it had (`num2words`, 60 KB of the release wasm, measured
 /// by building the module with and without it) read the same cardinals as the
 /// engine and a worse remainder, so it was removed rather than kept beside it —
-/// see `tn::Lang::reader`. What that costs is the one case this function cannot
-/// paper over: a sentence with something in it for the engine that the engine did
-/// not read — because there is no engine, or because it failed on this sentence —
-/// has no second reading to fall back to. Reading it anyway would drop the
-/// numerals out of the IPA (`I have 3 cats` → `aɪ hæv kˈæts`, the bug this stage
-/// exists to close), so the sentence is declined instead
-/// ([`PipelineError::Numerals`]) and `PhonemizeError` reports it as a missing
-/// dictionary, which is what `prepare` is for.
+/// see [`crate::tn::engine`] for the reader it replaced. What that costs is the
+/// one case this function cannot paper over: a sentence with something in it for
+/// the engine that the engine did not read — because there is no engine, or
+/// because it failed on this sentence — has no second reading to fall back to.
+/// Reading it anyway would drop the numerals out of the IPA (`I have 3 cats` →
+/// `aɪ hæv kˈæts`, the bug this stage exists to close), so the sentence is
+/// declined instead ([`PipelineError::Numerals`]) and `PhonemizeError` reports
+/// it as a missing dictionary, which is what `prepare` is for.
 ///
 /// Nothing else about `tn`'s optionality changed: a sentence with no digit, symbol
 /// or abbreviation in it is skipped by the gate and phonemized with no engine at

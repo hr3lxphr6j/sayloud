@@ -25,7 +25,7 @@ import { browser } from 'wxt/browser';
 import { ReaderController } from '~/entrypoints/reader.content/ReaderController';
 import { ReaderPanel } from '~/entrypoints/reader.content/ReaderPanel';
 import type { Block } from '~/lib/extractor';
-import { createTranslator, type Lang, resolveLang } from '~/lib/i18n';
+import { browserLanguages, createTranslator, type Lang, resolveLang } from '~/lib/i18n';
 import { isInterceptHash, parseInterceptedUrl } from '~/lib/pdf/dnr';
 import type { EmbedBlock, EmbedRect, EmbedRun } from '~/lib/pdf/embed/blocks';
 import {
@@ -112,7 +112,7 @@ let viewerApi: ViewerApi | null = null;
 let engine: EmbedEngine | null = null;
 let enginePromise: Promise<EmbedEngine> | null = null;
 /** The language the chrome and the sidebar render in. */
-let uiLang: Lang = resolveLang(DEFAULT_SETTINGS.uiLang, navigator.language);
+let uiLang: Lang = resolveLang(DEFAULT_SETTINGS.uiLang, browserLanguages());
 
 let registry: PluginRegistry | null = null;
 /** Bumped for every document opened, so a slow open cannot overwrite a newer one. */
@@ -526,7 +526,7 @@ function handleSearchState(next: ViewerSearchState): void {
 
 /** Update the interface language when the settings load or change. */
 function applyUiLang(preference: UiLang): void {
-  const next = resolveLang(preference, navigator.language);
+  const next = resolveLang(preference, browserLanguages());
   if (next === uiLang) return;
   uiLang = next;
   drawChrome();

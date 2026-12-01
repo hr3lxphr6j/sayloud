@@ -114,9 +114,14 @@ const CODE_KEYS: Record<ProviderErrorCode, MessageKey> = {
 /** The message of any thrown value, for logs and fallback copy. */
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
-  // A DOMException does not extend Error, and a failed `fetch` rejects with one.
-  if (typeof error === 'object' && error !== null && 'name' in error) {
-    const name = (error as { name: unknown }).name;
+  // A rejection reason is not necessarily an `Error` — a DOMException is not,
+  // and a failed `fetch` rejects with one. Both fields are read: the message is
+  // the half that says what happened (`connect ECONNREFUSED`), the name is the
+  // half that says what kind (`TimeoutError`), so the message wins and the name
+  // fills in when there is none.
+  if (typeof error === 'object' && error !== null) {
+    const { message, name } = error as { message?: unknown; name?: unknown };
+    if (typeof message === 'string' && message.length > 0) return message;
     if (typeof name === 'string') return name;
   }
   return String(error);

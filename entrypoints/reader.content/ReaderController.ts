@@ -11,7 +11,7 @@ import {
 import { isEngineEvent } from '~/lib/engine-event';
 import { extractBlocks } from '~/lib/extractor';
 import { Highlighter, installHighlightStyles } from '~/lib/highlighter';
-import { createTranslator, resolveLang, type Translator } from '~/lib/i18n';
+import { browserLanguages, createTranslator, resolveLang, type Translator } from '~/lib/i18n';
 import { PORT_NAME } from '~/lib/port';
 import { type EngineCommand, type EngineStatus, isVoiceSelectionError } from '~/lib/protocol';
 import { buildReadingDoc, type ReadingDoc, toEngineSentences } from '~/lib/reading-doc';
@@ -668,7 +668,7 @@ export class ReaderController {
     // then would re-align the page and bind a `scroll` listener that nothing
     // ever removes.
     if (this.disposed) return;
-    this.t = createTranslator(resolveLang(settings.uiLang, navigator.language));
+    this.t = createTranslator(resolveLang(settings.uiLang, browserLanguages()));
     this.setAutoScroll(settings.autoScroll);
 
     // Redraw an open window so its own line follows the interface language.

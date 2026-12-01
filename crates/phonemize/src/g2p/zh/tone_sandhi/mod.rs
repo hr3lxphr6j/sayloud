@@ -143,8 +143,9 @@ const THIRD: u8 = 3;
 
 /// Word endings that are neutral: the sentence-final particles.
 ///
-/// `tone_sandhi.py`'s `"吧呢啊呐噻嘛吖嗨呐哦哒滴哩哟喽啰耶喔诶"`, in its order.
-const PARTICLES: &str = "吧呢啊呐噻嘛吖嗨呐哦哒滴哩哟喽啰耶喔诶";
+/// `tone_sandhi.py`'s `"吧呢啊呐噻嘛吖嗨呐哦哒滴哩哟喽啰耶喔诶"`, in its order,
+/// with the reference's duplicate `呐` collapsed: only membership is asked here.
+const PARTICLES: &str = "吧呢啊呐噻嘛吖嗨哦哒滴哩哟喽啰耶喔诶";
 
 /// 的/地/得 as a word ending, which are structural rather than lexical.
 const STRUCTURAL: &str = "的地得";

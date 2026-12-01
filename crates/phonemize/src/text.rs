@@ -14,13 +14,13 @@ use crate::provenance::{replace_or_keep, Emitted, SpannedText};
 use crate::unicode::{self, KATAKANA_PHONETIC_EXTENSIONS};
 
 /// A script run plus where it starts, in characters of the text it was
-/// segmented from ([`SpannedText`], so the pipeline can turn the position into
-/// a range of the *original* input with [`SpannedText::char_range`]).
+/// segmented from (`SpannedText`, so the pipeline can turn the position into
+/// a range of the *original* input with `SpannedText::char_range`).
 #[derive(Debug, Clone)]
-pub struct SpannedRun {
-    pub run: ScriptRun,
+pub(crate) struct SpannedRun {
+    pub(crate) run: ScriptRun,
     /// Character index of the run's first character.
-    pub start: usize,
+    pub(crate) start: usize,
 }
 
 impl ScriptRun {
@@ -52,9 +52,10 @@ pub enum ScriptRun {
 /// Every key is a single character and no replacement contains another key, so
 /// the mapping can be applied character by character: a mark that comes out of
 /// the table can never be a mark that goes back into it. Every replacement is
-/// also at most as long as the mark it replaces, so a string allocated with the
-/// input's byte length never has to grow. The replacement strings carry the
-/// spaces the marks imply, which is why the result is trimmed.
+/// also at most as many *bytes* as the mark it replaces (some are two characters
+/// where the mark was one, but the second is an ASCII space), so a string
+/// allocated with the input's byte length never has to grow. The replacement
+/// strings carry the spaces the marks imply, which is why the result is trimmed.
 ///
 /// This is the map Japanese and English share. The one mark that only Japanese
 /// text has is [`normalize_ja_punctuation`]'s, applied after it.
@@ -63,7 +64,7 @@ pub fn normalize_punctuation(text: &str) -> String {
 }
 
 /// [`normalize_punctuation`], keeping track of where each character came from.
-pub fn normalize_punctuation_spanned(text: SpannedText) -> SpannedText {
+pub(crate) fn normalize_punctuation_spanned(text: SpannedText) -> SpannedText {
     let mut text = text;
     text.map_chars(|ch| replace_or_keep(ch, punctuation_replacement(ch)));
     text.trim();
@@ -123,7 +124,7 @@ pub fn normalize_ja_punctuation(text: &str) -> String {
 }
 
 /// [`normalize_ja_punctuation`], keeping track of where each character came from.
-pub fn normalize_ja_punctuation_spanned(text: SpannedText) -> SpannedText {
+pub(crate) fn normalize_ja_punctuation_spanned(text: SpannedText) -> SpannedText {
     let mut text = text;
     text.map_chars(|ch| replace_or_keep(ch, (ch == '・').then_some(", ")));
     text
@@ -158,7 +159,7 @@ pub fn to_half_width(text: &str) -> String {
 }
 
 /// [`to_half_width`], keeping track of where each character came from.
-pub fn to_half_width_spanned(text: SpannedText) -> SpannedText {
+pub(crate) fn to_half_width_spanned(text: SpannedText) -> SpannedText {
     let mut text = text;
     text.map_chars(|ch| {
         Emitted::One(match ch {
@@ -193,7 +194,7 @@ pub fn segment_text(text: &str) -> Vec<ScriptRun> {
 }
 
 /// [`segment_text`], with each run's position in the text.
-pub fn segment_text_spanned(text: &SpannedText) -> Vec<SpannedRun> {
+pub(crate) fn segment_text_spanned(text: &SpannedText) -> Vec<SpannedRun> {
     segment_by_spanned(text, false)
 }
 
@@ -219,7 +220,7 @@ pub fn segment_japanese(text: &str) -> Vec<ScriptRun> {
 }
 
 /// [`segment_japanese`], with each run's position in the text.
-pub fn segment_japanese_spanned(text: &SpannedText) -> Vec<SpannedRun> {
+pub(crate) fn segment_japanese_spanned(text: &SpannedText) -> Vec<SpannedRun> {
     segment_by_spanned(text, true)
 }
 

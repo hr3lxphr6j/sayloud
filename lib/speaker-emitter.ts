@@ -62,7 +62,13 @@ export class SpeakerEmitter {
   }
 
   emit<K extends keyof SpeakerEvents>(event: K, payload: SpeakerEvents[K]): void {
-    for (const handler of this.listeners[event]) handler(payload);
+    // The set is copied before the loop, so the listeners of an event are the
+    // ones subscribed when it was emitted. Iterating the live set instead lets
+    // a handler unsubscribe another one that has not run yet, which silently
+    // drops that listener's copy of an event it was already there for; it also
+    // lets a handler subscribe a new one that then runs inside the same emit.
+    // One array per event is cheap next to the playback it reports.
+    for (const handler of [...this.listeners[event]]) handler(payload);
   }
 
   /** Forget every listener, without a `removeListener` for each of them. */

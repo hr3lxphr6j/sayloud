@@ -30,6 +30,14 @@ describe('formatBytes', () => {
     expect(formatBytes(1234)).toBe('1.2 KB');
     expect(formatBytes(12.44 * 1024 * 1024)).toBe('12.4 MB');
   });
+
+  it('shows an unusable number as nothing rather than "NaN MB"', () => {
+    // A sum that never got a value is a bug upstream, but the panel is not the
+    // place to print `NaN` at the user: an empty measurement reads as empty.
+    expect(formatBytes(Number.NaN)).toBe('0 B');
+    expect(formatBytes(Number.POSITIVE_INFINITY)).toBe('0 B');
+    expect(formatBytes(Number.NEGATIVE_INFINITY)).toBe('0 B');
+  });
 });
 
 /**
@@ -61,5 +69,11 @@ describe('formatDecimalBytes', () => {
   it('drops a pointless decimal', () => {
     expect(formatDecimalBytes(1_000_000)).toBe('1 MB');
     expect(formatDecimalBytes(28_200_960)).toBe('28.2 MB');
+  });
+
+  it('shows an unusable number as nothing rather than "NaN MB"', () => {
+    expect(formatDecimalBytes(Number.NaN)).toBe('0 B');
+    expect(formatDecimalBytes(Number.POSITIVE_INFINITY)).toBe('0 B');
+    expect(formatDecimalBytes(Number.NEGATIVE_INFINITY)).toBe('0 B');
   });
 });

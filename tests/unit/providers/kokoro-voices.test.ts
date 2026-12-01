@@ -125,11 +125,13 @@ describe('KOKORO_VOICES', () => {
     }
   });
 
-  it('advertises no word timings', () => {
-    // Kokoro returns audio only, and SayLoud highlights the whole sentence
-    // rather than estimating word positions.
+  it('advertises word timings, which is what the provider reports', () => {
+    // `LocalProvider.capabilities().timings` is `'exact'` for these voices: the
+    // timestamped model returns per-token durations and the phonemizer traces
+    // each word's phonemes. A voice that said otherwise would hide the picker's
+    // timing badge for a feature every one of them has.
     for (const voice of KOKORO_VOICES) {
-      expect(voice.supportsTimings, voice.id).toBe(false);
+      expect(voice.supportsTimings, voice.id).toBe(true);
     }
   });
 });

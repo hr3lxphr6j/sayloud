@@ -9,10 +9,8 @@
 //! - [`segment_text`] splits into script runs before anything else looks at the
 //!   text, because each run takes a different route to phonemes.
 
-use std::iter::once;
-
 use crate::kana::{is_hiragana, is_katakana};
-use crate::provenance::{map_char_or_keep, SpannedText};
+use crate::provenance::{replace_or_keep, Emitted, SpannedText};
 use crate::unicode::{self, KATAKANA_PHONETIC_EXTENSIONS};
 
 /// A script run plus where it starts, in characters of the text it was
@@ -81,7 +79,7 @@ pub fn normalize_punctuation(text: &str) -> String {
 /// [`normalize_punctuation`], keeping track of where each character came from.
 pub fn normalize_punctuation_spanned(text: SpannedText) -> SpannedText {
     let mut text = text;
-    text.map_chars(|ch| map_char_or_keep(ch, punctuation_replacement(ch)));
+    text.map_chars(|ch| replace_or_keep(ch, punctuation_replacement(ch)));
     text.trim();
     text
 }
@@ -141,7 +139,7 @@ pub fn normalize_ja_punctuation(text: &str) -> String {
 /// [`normalize_ja_punctuation`], keeping track of where each character came from.
 pub fn normalize_ja_punctuation_spanned(text: SpannedText) -> SpannedText {
     let mut text = text;
-    text.map_chars(|ch| map_char_or_keep(ch, (ch == '・').then_some(", ")));
+    text.map_chars(|ch| replace_or_keep(ch, (ch == '・').then_some(", ")));
     text
 }
 
@@ -177,7 +175,7 @@ pub fn to_half_width(text: &str) -> String {
 pub fn to_half_width_spanned(text: SpannedText) -> SpannedText {
     let mut text = text;
     text.map_chars(|ch| {
-        once(match ch {
+        Emitted::One(match ch {
             // Full-width digits U+FF10..U+FF19, capitals U+FF21..U+FF3A and
             // lower case U+FF41..U+FF5A.
             '\u{ff10}'..='\u{ff19}' | '\u{ff21}'..='\u{ff3a}' | '\u{ff41}'..='\u{ff5a}' => {
@@ -185,7 +183,6 @@ pub fn to_half_width_spanned(text: SpannedText) -> SpannedText {
             }
             _ => ch,
         })
-        .collect::<Vec<char>>()
     });
     text
 }

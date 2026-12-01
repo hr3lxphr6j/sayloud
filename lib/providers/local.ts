@@ -113,7 +113,9 @@ export class LocalProvider implements Provider {
     // phonemizer traces each word's phonemes, so the highlight is measured, not
     // estimated — and a sentence whose words could not be traced reports no
     // timings at all rather than approximate ones, which is the same
-    // no-fabrication rule `alignTimings` runs on.
+    // no-fabrication rule `alignTimings` runs on. `KOKORO_VOICES` says the same
+    // per voice, so the picker's timing badge is not hiding a feature every one
+    // of them has.
     return { timings: 'exact', maxChars: MAX_CHARS, concurrency: CONCURRENCY };
   }
 
@@ -168,9 +170,10 @@ export class LocalProvider implements Provider {
     }
 
     const device = await this.deviceFor(local);
-    const engine = await this.engineFor();
+    const pending = this.engineFor();
 
     try {
+      const engine = await pending;
       // Idempotent for an unchanged tier and device, so this is cheap on every
       // sentence and only rebuilds when the user actually changed something.
       await engine.load(model, tier, device);
@@ -196,7 +199,12 @@ export class LocalProvider implements Provider {
       // request — leaves the engine in place, because rebuilding it would pay
       // for the ONNX session a second time for an error that is not about it.
       if (isWorkerDeadError(error)) {
-        this.engine = null;
+        // Only when it is still the engine on record: two sentences can share
+        // one, and the failure that arrives second belongs to the engine the
+        // first sentence already replaced. Clearing the record with it would
+        // drop the fresh engine — two workers nothing can reach and nothing
+        // will ever terminate.
+        if (this.engine === pending) this.engine = null;
         // Reported as a load failure rather than as itself: the code travels to
         // the panel, which has a sentence for "the model could not be loaded"
         // and none for a worker that stopped. The worker's own message is kept
@@ -243,13 +251,15 @@ export class LocalProvider implements Provider {
       );
     }
 
-    this.engine = resolve().then(({ source, allowFallback }) => create(source, allowFallback));
+    const pending = resolve().then(({ source, allowFallback }) => create(source, allowFallback));
     // A failed creation must not be remembered: the next sentence deserves a
-    // fresh attempt rather than the same rejection forever.
-    this.engine.catch(() => {
-      this.engine = null;
+    // fresh attempt rather than the same rejection forever — and the check is
+    // by identity, so a newer engine is left alone.
+    pending.catch(() => {
+      if (this.engine === pending) this.engine = null;
     });
-    return this.engine;
+    this.engine = pending;
+    return pending;
   }
 }
 

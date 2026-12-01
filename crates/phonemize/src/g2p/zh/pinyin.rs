@@ -92,12 +92,16 @@ const PROBABILITY_UNKNOWN: f64 = 1e-13;
 
 /// `TONE_MAPPING` from `chinese.ts`, indexed by tone number.
 ///
-/// The table's `0` placeholder is replaced with one of these and `retone` folds
-/// it into an arrow. The neutral tone (5) contributes nothing — a *value* rather
-/// than a missing entry, and the difference decides whether a neutral-tone
+/// The table's `0` placeholder is replaced with one of these and they are the
+/// arrows Kokoro's tokenizer knows — the fold `retone` used to do, kept here as
+/// data so the placeholder can be replaced in the same pass that drops the
+/// combining mark. The order in the old fold was forced (`˥` is a prefix of
+/// `˥˩`), which is what made it four chained `replace` calls; an entry per tone
+/// has no such hazard. The neutral tone (5) contributes nothing — a *value*
+/// rather than a missing entry, and the difference decides whether a neutral-tone
 /// syllable is quietly toneless or rejected. Index 0 is unreachable:
 /// `pinyin-pro` numbers the neutral tone `0` and this module maps it to 5 first.
-const TONE_LETTERS: [&str; 6] = ["", "˥", "˧˥", "˧˩˧", "˥˩", ""];
+const TONE_ARROWS: [&str; 6] = ["", "→", "↗", "↓", "↘", ""];
 
 /// One syllable, as `pinyin-pro` writes it with `toneType: 'num'`: `ni3`.
 ///
@@ -406,9 +410,9 @@ impl ChinesePinyin {
             }
         })?;
 
-        let tone_letter = match tone {
-            Some(tone) if (1..TONE_LETTERS.len() as u8).contains(&tone) => {
-                TONE_LETTERS[tone as usize]
+        let tone_arrow = match tone {
+            Some(tone) if (1..TONE_ARROWS.len() as u8).contains(&tone) => {
+                TONE_ARROWS[tone as usize]
             }
             _ => {
                 return Err(PinyinError::UnknownSyllable {
@@ -424,7 +428,19 @@ impl ChinesePinyin {
         // identical to the training target's rather than merely equivalent after
         // tokenisation. U+0329, in ʂɻ̩, is *not* deleted: it is a different mark
         // and the vocabulary has it.
-        let ipa = retone(&template.replace('0', tone_letter)).replace('\u{032F}', "");
+        //
+        // One pass, and one allocation: the placeholder, the tone arrow and the
+        // deleted mark are three independent substitutions, so the chained
+        // `replace` calls that used to build six strings per syllable compute the
+        // same answer with one.
+        let mut ipa = String::with_capacity(template.len() + tone_arrow.len() + 2);
+        for character in template.chars() {
+            match character {
+                '0' => ipa.push_str(tone_arrow),
+                '\u{032F}' => {}
+                other => ipa.push(other),
+            }
+        }
 
         // The erhua coda goes on last, after the tone letter, because it is a
         // coda on the syllable and not part of the vowel the tone marks.
@@ -882,17 +898,6 @@ fn better(existing: Option<State>, candidate: State) -> State {
     }
 }
 
-/// Fold a tone letter into the arrow Kokoro's tokenizer knows.
-///
-/// The order is forced: `˥` is a prefix of `˥˩`, so replacing it before `˥˩`
-/// would turn every fourth tone into a first tone.
-fn retone(ipa: &str) -> String {
-    ipa.replace("˧˩˧", "↓")
-        .replace("˧˥", "↗")
-        .replace("˥˩", "↘")
-        .replace("˥", "→")
-}
-
 /// The 一/不/了/々 rules, as data.
 #[derive(Debug, Default)]
 struct Special {
@@ -1042,3 +1047,20 @@ fn only(field: &str) -> char {
 
 /// The tables, shared by every `ChinesePinyin` in the process.
 static TABLES: OnceLock<Tables> = OnceLock::new();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_syllable_table_spells_its_tone_with_the_placeholder() {
+        // `syllable_to_ipa` substitutes a tone arrow for the table's `0` in one
+        // pass, which is the same string the old `replace('0', …)` followed by
+        // `retone` produced only while a template's tone really is that
+        // placeholder. A template carrying a tone letter of its own would not be
+        // replaced by an arrow, and would reach the tokenizer as a character it
+        // cannot use.
+        assert!(!SYLLABLES.contains('˧'), "a tone letter in the table");
+        assert!(!SYLLABLES.contains('˥'), "a tone letter in the table");
+    }
+}

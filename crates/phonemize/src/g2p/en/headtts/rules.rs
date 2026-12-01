@@ -378,38 +378,43 @@ pub const RULES: &[Rule] = &[
     Rule { regex: "z", advance: 1, phonemes: "z" },
 ];
 
-/// The rules to try for the character at the current position.
+/// The rules to try for the character at the current position, and where that
+/// group starts in [`RULES`].
+///
+/// The index is what [`crate::g2p::en::headtts::engine`] keys its compiled-
+/// regex slot table by: a rule has no index of its own in the table, so the
+/// group has to hand one out.
 ///
 /// `None` for anything outside `A`–`Z`, which upstream skips without consuming
 /// — the same answer, since a character with no group has no spelling either way.
-pub fn group(letter: char) -> Option<&'static [Rule]> {
+pub fn group(letter: char) -> Option<(usize, &'static [Rule])> {
     match letter {
-        'A' => Some(&RULES[0..33]),
-        'B' => Some(&RULES[33..39]),
-        'C' => Some(&RULES[39..50]),
-        'D' => Some(&RULES[50..60]),
-        'E' => Some(&RULES[60..95]),
-        'F' => Some(&RULES[95..97]),
-        'G' => Some(&RULES[97..107]),
-        'H' => Some(&RULES[107..113]),
-        'I' => Some(&RULES[113..141]),
-        'J' => Some(&RULES[141..142]),
-        'K' => Some(&RULES[142..144]),
-        'L' => Some(&RULES[144..149]),
-        'M' => Some(&RULES[149..151]),
-        'N' => Some(&RULES[151..159]),
-        'O' => Some(&RULES[159..207]),
-        'P' => Some(&RULES[207..212]),
-        'Q' => Some(&RULES[212..215]),
-        'R' => Some(&RULES[215..217]),
-        'S' => Some(&RULES[217..240]),
-        'T' => Some(&RULES[240..266]),
-        'U' => Some(&RULES[266..281]),
-        'V' => Some(&RULES[281..283]),
-        'W' => Some(&RULES[283..295]),
-        'X' => Some(&RULES[295..297]),
-        'Y' => Some(&RULES[297..308]),
-        'Z' => Some(&RULES[308..309]),
+        'A' => Some((0, &RULES[0..33])),
+        'B' => Some((33, &RULES[33..39])),
+        'C' => Some((39, &RULES[39..50])),
+        'D' => Some((50, &RULES[50..60])),
+        'E' => Some((60, &RULES[60..95])),
+        'F' => Some((95, &RULES[95..97])),
+        'G' => Some((97, &RULES[97..107])),
+        'H' => Some((107, &RULES[107..113])),
+        'I' => Some((113, &RULES[113..141])),
+        'J' => Some((141, &RULES[141..142])),
+        'K' => Some((142, &RULES[142..144])),
+        'L' => Some((144, &RULES[144..149])),
+        'M' => Some((149, &RULES[149..151])),
+        'N' => Some((151, &RULES[151..159])),
+        'O' => Some((159, &RULES[159..207])),
+        'P' => Some((207, &RULES[207..212])),
+        'Q' => Some((212, &RULES[212..215])),
+        'R' => Some((215, &RULES[215..217])),
+        'S' => Some((217, &RULES[217..240])),
+        'T' => Some((240, &RULES[240..266])),
+        'U' => Some((266, &RULES[266..281])),
+        'V' => Some((281, &RULES[281..283])),
+        'W' => Some((283, &RULES[283..295])),
+        'X' => Some((295, &RULES[295..297])),
+        'Y' => Some((297, &RULES[297..308])),
+        'Z' => Some((308, &RULES[308..309])),
         _ => None,
     }
 }

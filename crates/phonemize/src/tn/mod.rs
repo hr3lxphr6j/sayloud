@@ -97,6 +97,29 @@ impl std::fmt::Display for NoReader {
     }
 }
 
+/// What the numeral step produced.
+///
+/// The text is what goes on to the next stage. `engine_ran` is the half a caller
+/// cannot read off the text: a sentence the engine declined and a sentence the
+/// engine read and found nothing in both come back unchanged, and only the second
+/// one is a reading this stage failed to find.
+///
+/// **The flag is the engine's own answer, not "there is an engine".** That is the
+/// distinction the pipeline needs for `report_unread`'s `tn-no-path`: before it
+/// existed, `pipeline` passed `engine.is_some()`, so a Chinese or Japanese
+/// sentence with no numeral in it — which `should_normalize` declines before the
+/// tagger — was reported as an engine that found no path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Normalized<'a> {
+    /// The text as the next stage should see it: the engine's output, or the
+    /// input when there was nothing for the engine to do.
+    pub text: Cow<'a, str>,
+    /// Whether the engine's tagger and verbalizer ran on this text. `false` means
+    /// the gate skipped it (English) or the engine's own `should_normalize`
+    /// declined it (Chinese and Japanese).
+    pub engine_ran: bool,
+}
+
 /// The numeral step: WeText if there is one, and a refusal if there is not.
 ///
 /// `text` is the text as the stage's caller wants the engine to see it — for
@@ -125,7 +148,7 @@ pub fn normalize<'a>(
     text: &'a str,
     lang: Lang,
     engine: Option<&Normalizer>,
-) -> Result<Cow<'a, str>, NoReader> {
+) -> Result<Normalized<'a>, NoReader> {
     // The engine is there and the gate says there is nothing here for it.
     // Skipping is then the same as running it, because `gate` only returns
     // `false` for text whose digits the tagger would have passed through.
@@ -134,11 +157,17 @@ pub fn normalize<'a>(
     let skipped = lang.gate() == Gate::CheapSkip && !gate::needs_normalization(text);
 
     match engine {
-        Some(engine) if !skipped => match engine.normalize(text) {
-            Ok(normalized) => Ok(Cow::Owned(normalized)),
+        Some(engine) if !skipped => match engine.normalize_with_report(text) {
+            Ok(normalized) => Ok(Normalized {
+                text: Cow::Owned(normalized.text),
+                engine_ran: normalized.engine_ran,
+            }),
             Err(error) => unread(text, Some(error)),
         },
-        Some(_) => Ok(Cow::Borrowed(text)),
+        Some(_) => Ok(Normalized {
+            text: Cow::Borrowed(text),
+            engine_ran: false,
+        }),
         None => unread(text, None),
     }
 }
@@ -151,12 +180,93 @@ pub fn normalize<'a>(
 /// ([`gate::drops_without_engine`]) — and the answer decides between a refusal and
 /// the text as it is. Only the *reason* travels differently, because only one of
 /// the two is a caller's to fix.
-fn unread(text: &str, error: Option<WeTextError>) -> Result<Cow<'_, str>, NoReader> {
+fn unread(text: &str, error: Option<WeTextError>) -> Result<Normalized<'_>, NoReader> {
     if !gate::drops_without_engine(text) {
-        return Ok(Cow::Borrowed(text));
+        return Ok(Normalized {
+            text: Cow::Borrowed(text),
+            engine_ran: false,
+        });
     }
     Err(match error {
         Some(error) => NoReader::Failed(error),
         None => NoReader::NoEngine,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tn::wetext::fst_names::EN_TN_TAGGER;
+    use crate::tn::wetext::{Language, NormalizerConfig};
+    use rustfst::fst_impls::VectorFst;
+    use rustfst::fst_traits::{MutableFst, SerializableFst};
+    use rustfst::semirings::TropicalWeight;
+    use rustfst::{Semiring, Tr, EPS_LABEL};
+
+    /// An English engine whose only FST cannot produce a cheapest path.
+    ///
+    /// The FST is an epsilon cycle with a negative weight, which composes through
+    /// the input acceptor because it consumes nothing; the relaxation bound in
+    /// `FstTextNormalizer::cheapest_path_labels` is what turns it into an error.
+    /// Nothing else is supplied and nothing else is switched on, so the failure
+    /// happens at the first FST the engine asks for.
+    fn failing_engine() -> Normalizer {
+        let mut fst = VectorFst::<TropicalWeight>::new();
+        let start = fst.add_state();
+        fst.set_start(start).unwrap();
+        // Every byte, so the composition accepts whatever the test sentence is:
+        // the cycle is on a state the composed FST keeps only if it can still
+        // reach a final state with the input that is left.
+        for byte in 1..=255 {
+            fst.add_tr(start, Tr::new(byte, byte, TropicalWeight::one(), start))
+                .unwrap();
+        }
+        fst.add_tr(
+            start,
+            Tr::new(EPS_LABEL, EPS_LABEL, TropicalWeight::new(-1.0), start),
+        )
+        .unwrap();
+        fst.set_final(start, TropicalWeight::one()).unwrap();
+
+        let mut bytes = Vec::new();
+        fst.store(&mut bytes).expect("the FST serializes");
+        // Leaked rather than kept alive beside the normalizer: the parse borrows
+        // the bytes, and a test-only leak is simpler than a struct that owns both.
+        let bytes: &'static [u8] = bytes.leak();
+
+        Normalizer::from_bytes(
+            NormalizerConfig::new().with_lang(Language::En),
+            [(EN_TN_TAGGER.to_string(), bytes)],
+        )
+        .expect("the FST parses")
+    }
+
+    /// An engine that failed on a sentence is [`NoReader::Failed`], and that is a
+    /// refusal rather than a sentence read with its numerals missing — the same
+    /// answer the pipeline gave when there was no engine at all.
+    #[test]
+    fn an_engine_failure_is_a_refusal_when_a_character_would_go_unspoken() {
+        let engine = failing_engine();
+
+        match normalize("I have 3 cats", Lang::En, Some(&engine)) {
+            Err(NoReader::Failed(WeTextError::FstOperationError(message))) => {
+                assert!(message.contains("negative cycle"), "{message}");
+            }
+            other => panic!("expected NoReader::Failed, got {other:?}"),
+        }
+    }
+
+    /// And a failure on text with nothing to lose is not a refusal: no digit, no
+    /// symbol the grammar reads and no full-width form means the engine's answer
+    /// would have been the text anyway, so the text goes on and `engine_ran` says
+    /// the reading is not the engine's.
+    #[test]
+    fn an_engine_failure_leaves_text_that_would_not_lose_anything_alone() {
+        let engine = failing_engine();
+
+        let normalized = normalize("Mr Smith", Lang::En, Some(&engine))
+            .expect("nothing in this text has no reading of its own");
+        assert_eq!(normalized.text, "Mr Smith");
+        assert!(!normalized.engine_ran);
+    }
 }

@@ -858,3 +858,43 @@ fn the_numeral_step_reads_these_entities() {
         );
     }
 }
+
+/// The Chinese half of `tests/ja_pipeline.rs::a_symbol_with_no_numeral_is_not_a_tn_no_path`:
+/// `should_normalize` declines a sentence with no `char::is_numeric` in it, so an
+/// unchanged return means the engine was never asked. The warning used to key off
+/// `engine.is_some()`, which reported every such sentence as an engine with no
+/// path as soon as a symbol was in it.
+#[test]
+fn a_symbol_with_no_numeral_is_not_a_tn_no_path() {
+    let Some(legacy) = legacy() else {
+        return;
+    };
+
+    for input in ["这个东西$很贵", "甲 = 乙"] {
+        let result = pipeline::phonemize_zh(
+            input,
+            &legacy.segmenter,
+            None,
+            ToneRules::Off,
+            Some(&legacy.engine),
+        )
+        .unwrap_or_else(|error| panic!("{input:?}: {error}"));
+
+        assert!(
+            result
+                .warnings
+                .iter()
+                .all(|warning| !warning.starts_with("tn-no-path")),
+            "{input:?} was reported as an engine that found no path: {:?}",
+            result.warnings
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("unread-symbol")),
+            "{input:?} lost a symbol with nothing said: {:?}",
+            result.warnings
+        );
+    }
+}

@@ -99,16 +99,21 @@ function generate(fixture) {
           `phonemes: ${literal(rule.phonemes)} },`,
       );
     }
-    ranges.push(`'${letter}' => Some(&RULES[${offset}..${offset + rules.length}]),`);
+    ranges.push(`'${letter}' => Some((${offset}, &RULES[${offset}..${offset + rules.length}])),`);
     offset += rules.length;
   }
   lines.push('];');
   lines.push('');
-  lines.push('/// The rules to try for the character at the current position.');
+  lines.push('/// The rules to try for the character at the current position, and where that');
+  lines.push('/// group starts in [`RULES`].');
+  lines.push('///');
+  lines.push('/// The index is what [`crate::g2p::en::headtts::engine`] keys its compiled-');
+  lines.push('/// regex slot table by: a rule has no index of its own in the table, so the');
+  lines.push('/// group has to hand one out.');
   lines.push('///');
   lines.push('/// `None` for anything outside `A`–`Z`, which upstream skips without consuming');
   lines.push('/// — the same answer, since a character with no group has no spelling either way.');
-  lines.push("pub fn group(letter: char) -> Option<&'static [Rule]> {");
+  lines.push("pub fn group(letter: char) -> Option<(usize, &'static [Rule])> {");
   lines.push('    match letter {');
   for (const range of ranges) {
     lines.push(`        ${range}`);

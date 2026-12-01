@@ -326,44 +326,66 @@ export class WorkerLocalEngine implements OnDeviceEngine {
     signal: AbortSignal
   ): Promise<RawPcm> {
     this.ensureAlive();
-    await Promise.all([this.initKokoro(), this.initPhonemizer()]);
-    if (signal.aborted) throw abortError();
 
-    const vocab = this.vocab;
-    if (!vocab) throw new Error('the model is not loaded');
-
-    await this.prepare(vocab, lang);
-    if (signal.aborted) throw abortError();
-
-    const pieces = await planPieces(text, async (piece) => {
-      if (signal.aborted) throw abortError();
-      const { phonemes, spans } = await this.phonemizeText(piece, vocab, lang);
-      return { ipa: phonemes, tokens: await this.countTokens(phonemes), spans };
+    // One listener for the whole call, installed before the first step rather
+    // than just before the inference: instantiating the wasm, decompressing a
+    // dictionary, phonemizing and counting tokens are four worker round trips,
+    // and a stop that arrives during them has to be heard then — the caller has
+    // already moved on, and finishing the work nobody is waiting for is what a
+    // seek feels like as a stall.
+    //
+    // `inFlight` is the inference request once there is one, because that is the
+    // only step the worker can be told to give up on; the other three are cheap
+    // enough to let finish and their replies are dropped.
+    let inFlight: number | null = null;
+    let giveUp: ((reason: unknown) => void) | undefined;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      giveUp = reject;
     });
-    if (signal.aborted) throw abortError();
-
-    const { id, reply } = this.kokoro.request((requestId) => ({
-      type: 'synthesize',
-      id: requestId,
-      pieces: pieces.map(({ ipa, spans }) => ({
-        ipa,
-        spans: spans !== undefined && spans.length > 0 ? spans : undefined,
-      })),
-      voiceId,
-      lang,
-    }));
-
-    // A seek or a stop has to reach the worker: the inference is already
-    // running, and dropping the reply would leave it occupying the device
-    // while the next sentence waits for it.
     const onAbort = (): void => {
-      this.kokoro.post({ type: 'cancel', id });
-      this.kokoro.abandon(id, abortError());
+      if (inFlight !== null) {
+        // The inference is already running: dropping the reply would leave it
+        // occupying the device while the next sentence waits for it.
+        this.kokoro.post({ type: 'cancel', id: inFlight });
+        this.kokoro.abandon(inFlight, abortError());
+      }
+      giveUp?.(abortError());
     };
     signal.addEventListener('abort', onAbort, { once: true });
 
     try {
-      const settled = await reply;
+      await Promise.race([Promise.all([this.initKokoro(), this.initPhonemizer()]), aborted]);
+      if (signal.aborted) throw abortError();
+
+      const vocab = this.vocab;
+      if (!vocab) throw new Error('the model is not loaded');
+
+      await Promise.race([this.prepare(vocab, lang), aborted]);
+      if (signal.aborted) throw abortError();
+
+      const pieces = await Promise.race([
+        planPieces(text, async (piece) => {
+          if (signal.aborted) throw abortError();
+          const { phonemes, spans } = await this.phonemizeText(piece, vocab, lang);
+          return { ipa: phonemes, tokens: await this.countTokens(phonemes), spans };
+        }),
+        aborted,
+      ]);
+      if (signal.aborted) throw abortError();
+
+      const request = this.kokoro.request((requestId) => ({
+        type: 'synthesize',
+        id: requestId,
+        pieces: pieces.map(({ ipa, spans }) => ({
+          ipa,
+          spans: spans !== undefined && spans.length > 0 ? spans : undefined,
+        })),
+        voiceId,
+        lang,
+      }));
+      inFlight = request.id;
+
+      const settled = await request.reply;
       if (settled.type !== 'pcm') throw unexpected('kokoro', settled.type);
       return { pcm: settled.pcm, sampleRate: settled.sampleRate, timings: settled.timings };
     } finally {

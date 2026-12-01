@@ -149,6 +149,24 @@ describe('PhonemizeService', () => {
     expect(built).toBe(1);
   });
 
+  it('shares one instantiation between calls that overlap', async () => {
+    // Two messages can arrive together: the coordinator's handshake is per
+    // engine, and a `prepare` is not awaited by it. Without the in-flight
+    // promise, both would see no instance and both would instantiate 5 MB of
+    // wasm — one of them reachable by nothing.
+    let built = 0;
+    const service = new PhonemizeService({
+      create: () => {
+        built += 1;
+        return new RustPhonemizer({ wasm: WASM });
+      },
+    });
+
+    await Promise.all([service.init(), service.init(), service.init()]);
+
+    expect(built).toBe(1);
+  });
+
   it('refuses to phonemize before init', () => {
     // The coordinator cannot reach this — it awaits the handshake first — but
     // the failure has to be an error rather than an empty string, because an

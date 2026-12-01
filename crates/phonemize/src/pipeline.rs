@@ -14,7 +14,6 @@
 //! language-specific about it is *where* in the sequence it runs — which is the
 //! caller's business and not the step's.
 
-use std::borrow::Cow;
 use std::iter::once;
 
 use crate::canonical;
@@ -117,7 +116,7 @@ fn read_numerals<'a>(
     text: &'a str,
     lang: tn::Lang,
     engine: Option<&WeTextNormalizer>,
-) -> Result<Cow<'a, str>, PipelineError> {
+) -> Result<tn::Normalized<'a>, PipelineError> {
     tn::normalize(text, lang, engine).map_err(PipelineError::Numerals)
 }
 
@@ -377,12 +376,16 @@ pub fn phonemize_ja(
     let with_numerals = read_numerals(punctuated.text(), tn::Lang::Ja, engine)?;
 
     let mut accumulator = Accumulator::default();
+    // `engine_ran` is the engine's own answer, not "an engine exists": a
+    // Japanese sentence with no numeral in it never reaches the tagger
+    // (`should_normalize`), and reporting that as "no path" was a warning on
+    // ordinary text.
     report_unread(
         &mut accumulator,
         punctuated.text(),
-        &with_numerals,
-        &with_numerals,
-        engine.is_some(),
+        &with_numerals.text,
+        &with_numerals.text,
+        with_numerals.engine_ran,
     );
 
     // Anything the engine did not read is spelled so it is still audible; the
@@ -391,10 +394,10 @@ pub fn phonemize_ja(
     // character (`SpannedText::aligned`), so the words it left verbatim stay
     // traceable and only the engine's own output loses its span.
     let spelled = spell_digits_spanned(
-        if with_numerals.as_ref() == punctuated.text() {
+        if with_numerals.text.as_ref() == punctuated.text() {
             punctuated
         } else {
-            SpannedText::aligned(&punctuated, &with_numerals)
+            SpannedText::aligned(&punctuated, &with_numerals.text)
         },
         tn::Lang::Ja,
     );
@@ -602,24 +605,24 @@ pub fn phonemize_en(
 
     let mut accumulator = Accumulator::default();
     // English only enters the engine when its own cheap gate says so; a skip is
-    // not a "no path" and must not be reported as one.
-    let engine_ran = engine.is_some() && tn::needs_normalization(normalized.text());
+    // not a "no path" and must not be reported as one. The engine reports that
+    // itself, so this is the gate's answer and not a second evaluation of it.
     report_unread(
         &mut accumulator,
         normalized.text(),
-        &with_numerals,
-        &with_numerals,
-        engine_ran,
+        &with_numerals.text,
+        &with_numerals.text,
+        with_numerals.engine_ran,
     );
 
     // A rewrite the engine made is aligned back to the input character by
     // character (`SpannedText::aligned`), so the words it left verbatim stay
     // traceable and only the engine's own output loses its span.
     let spelled = spell_digits_spanned(
-        if with_numerals.as_ref() == normalized.text() {
+        if with_numerals.text.as_ref() == normalized.text() {
             normalized
         } else {
-            SpannedText::aligned(&normalized, &with_numerals)
+            SpannedText::aligned(&normalized, &with_numerals.text)
         },
         tn::Lang::En,
     );
@@ -789,13 +792,12 @@ pub fn phonemize_zh(
     // traceable and only the engine's own output loses its span. The alignment
     // is against the text the engine was given, and the punctuation map and the
     // width fold run on its output — the same order the plain pipeline has.
-    let normalized = zh_text::map_punctuation_spanned(
-        if with_numerals.as_ref() == folded_text {
-            folded
-        } else {
-            SpannedText::aligned(&folded, &with_numerals)
-        },
-    );
+    let aligned = if with_numerals.text.as_ref() == folded_text {
+        folded
+    } else {
+        SpannedText::aligned(&folded, &with_numerals.text)
+    };
+    let normalized = zh_text::map_punctuation_spanned(aligned);
     let half_width = to_half_width_spanned(normalized);
 
     let chinese = ChinesePinyin::new();
@@ -805,9 +807,9 @@ pub fn phonemize_zh(
     report_unread(
         &mut accumulator,
         &folded_text,
-        &with_numerals,
+        &with_numerals.text,
         half_width.text(),
-        engine.is_some(),
+        with_numerals.engine_ran,
     );
 
     let spelled = spell_digits_spanned(half_width, tn::Lang::Zh);
@@ -963,6 +965,11 @@ const UNREAD_SYMBOLS: &[char] = &[
 /// English and Japanese, the half-width fold for Chinese). A no-path is
 /// `tn_output == tn_input` on a sentence that went into the engine — the one
 /// case where the pipeline would otherwise continue as if nothing happened.
+///
+/// `engine_ran` is the engine's own report ([`tn::Normalized::engine_ran`]), not
+/// whether one was available: a sentence the English gate skipped, or one
+/// `should_normalize` declined for Chinese or Japanese, never had a path to find,
+/// and saying so would put a warning on ordinary text.
 fn report_unread(
     accumulator: &mut Accumulator,
     tn_input: &str,

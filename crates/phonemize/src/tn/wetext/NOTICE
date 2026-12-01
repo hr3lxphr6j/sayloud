@@ -31,8 +31,11 @@ dependency; the sixth is a correctness fix found after the copy landed, the
 seventh is what wiring Chinese and Japanese up needed, the eighth is a defect of
 upstream's own that turning `fix_contractions` on exposed, and the ninth replaces
 the contraction matcher with the engine upstream's own dependency uses. The tenth
-is a notice and not a change. Nothing else about the normalization logic was
-touched.
+is a notice and not a change. The eleventh, twelfth and thirteenth are the
+2026-11-30 code review's findings in the same module: a path extraction that hid
+its own errors, a token parser that rebuilt its tables every sentence, and a
+normalizer that copied every sentence twice before asking whether it needed to.
+Nothing else about the normalization logic was touched.
 
 1. `text_normalizer.rs`: added `FstTextNormalizer::from_bytes`, and removed
    `from_file`. `rustfst`'s `SerializableFst::load` takes the whole OpenFST
@@ -255,3 +258,91 @@ minimum.
     file of its own rather than a paragraph in this one: `wetext-rs` and
     WeTextProcessing are Apache-2.0 and cover the FSTs and the ported code, and this
     covers data neither of them wrote.
+
+11. `text_normalizer.rs`: path extraction reports what it could not do, and the
+    label encoding is read from the FST instead of guessed from one path.
+
+    **`cheapest_path_labels` returns `Result<Option<Vec<Label>>>`.** It used to
+    return `Option<Vec<Label>>` and spell every internal failure as `None`, which
+    the caller cannot tell apart from "this grammar has no reading for this text":
+    `get_trs(state).ok()?` and the `incoming[state]?` of the backtrack both turned
+    a broken FST into the input text, unchanged and unreported. The two answers are
+    different now — `Ok(None)` is no successful path, `Err` is the FST — and `Err`
+    travels out of `Normalizer::normalize`, where `crate::tn::normalize` turns it
+    into `NoReader::Failed` for text that would otherwise lose a character and into
+    the unchanged text for text that would not (the rule is
+    `gate::drops_without_engine`, and it is the same rule a missing engine gets).
+
+    Indices are checked rather than indexed: `dist.get`/`dist.get_mut` on the
+    relaxed cost, `incoming.get` on the backtrack. An arc pointing outside the
+    state array is an error, not a panic in a wasm worker with no way to report it.
+
+    **A negative cycle is an error.** The `|V|`-round bound was already what makes
+    termination unconditional; a change on the last round is the standard
+    negative-cycle witness (a shortest path has at most `|V| - 1` arcs, so a
+    round-`|V|` improvement can only come from a cycle that pays for itself). The
+    old loop would have run to the bound and returned the cheapest *prefix* it had
+    recorded. SPFA was considered and measured against: composing the shipped
+    English grammars with inputs of 11 to 161 characters gives FSTs of 12 to 35
+    states, the loop exits after 2 rounds and scans at most 68 arcs per composition,
+    so a queue would be more code for a difference no timer can see. Bellman-Ford
+    stays.
+
+    **The encoding is `LabelEncoding::of(&fst)`**, read once at parse time from the
+    FST's own output labels: a label above 255 cannot be a UTF-8 byte, an
+    all-ASCII code-point grammar decodes identically as bytes, so the highest label
+    is the answer and it is the same answer for every path. The old
+    `any(label > 255)` looked at *one path*, which is the same thing only by
+    accident. Measured over the eight shipped assets: 243 distinct labels each, the
+    highest 244, no label above 255 — pynini's byte token type, which is also why
+    the input is fed as UTF-8 bytes.
+
+    `labels_to_string` no longer drops a character. Upstream's
+    `filter_map(char::from_u32)` turned a lone surrogate — or a label a byte FST
+    could not have produced — into silence in the middle of the output; both are
+    `WeTextError::FstOperationError` now.
+
+12. `token_parser.rs`: the field-order tables are static, a repeated key is one
+    field, and a token that will not parse is an error.
+
+    `TokenParser::new` built a `HashMap<String, Vec<String>>` — five entries and
+    sixteen strings — on every `reorder`, which is once per normalized sentence,
+    for data that never changes. `Orders` is an enum over the three tables and
+    `Orders::for_token` is a match, so a reorder allocates nothing for ordering.
+
+    **`reorder` propagates `TokenParseError`.** It used to return the input
+    unchanged, which handed a string still carrying `date { year: "2024" }` to the
+    verbalizer: a grammar matches none of it, and the entity's reading is lost with
+    nothing said. The error now travels the same road as (11). Not reachable in any
+    corpus this crate tests — the probe was the shipped tagger over the English,
+    Chinese and Japanese corpora, with no parse failure — and it is an error rather
+    than a panic because a tagger output we did not anticipate is not a reason to
+    take the worker down.
+
+    **A repeated key is one field.** `Token::append` pushed the key onto `order`
+    every time and inserted into `members` (which can hold one value), so a token
+    read under `preserve_order: "true"`, or one whose name has no table entry, came
+    out as `year: "2025" month: "1" year: "2025"`. The key keeps its first position
+    and takes the last value. Verified against the copy as it stood: both of those
+    shapes emitted the field twice before this change and once after; a token with
+    a defined order never showed it, because the table's keys are what get emitted.
+
+13. `normalizer.rs`: the text is borrowed until a step owns it, and the call says
+    whether the tagger ran.
+
+    `normalize_with_config` opened with `text.to_string()` and a second copy for
+    the trim, so every sentence paid two full-string allocations before any of the
+    eight steps had decided anything. The steps now take and return `Cow`: the
+    contraction guard, `preprocess`, `should_normalize` and `postprocess` all borrow
+    when they change nothing, and `into_owned` is the one copy the `String`-returning
+    API cannot avoid. `preprocess`'s trim is a slice rather than a new string, and
+    `postprocess` clones only when the trim actually removes something.
+
+    `Normalizer::normalize_with_report` returns `Normalized { text, engine_ran }`,
+    where `engine_ran` is `should_normalize`'s answer — whether the tagger, the
+    reorder and the verbalizer were entered. Nothing in the text can tell a caller
+    that: a sentence the engine declined and one it read and found nothing both come
+    back unchanged, and `pipeline::report_unread` needs the difference to avoid
+    calling a declined sentence a missing reading. `crate::tn::normalize` passes the
+    flag on and `pipeline` uses it in place of `engine.is_some()` for Chinese and
+    Japanese and in place of a second gate call for English.

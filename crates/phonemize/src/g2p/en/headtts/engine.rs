@@ -39,13 +39,14 @@
 //!
 //! There are 309, and compiling them all up front would spend milliseconds on the
 //! first OOV word a sentence happens to contain — and, worse, would spend them in
-//! `prepare` on a language that may never phonemize English at all. `CACHE`
-//! compiles each one the first time a rule is tried, and keeps it. A rule that is
-//! never tried is never compiled, and the rules a word does not reach cost a hash
-//! lookup each.
+//! `prepare` on a language that may never phonemize English at all. An array of
+//! `OnceLock`s, indexed by the rule's position in [`rules::RULES`], compiles each
+//! one the first time it is tried, and keeps it. A rule that is never tried is
+//! never compiled, and a rule a word does not reach costs an atomic load each.
 //!
-//! `Regex` is `Arc` inside, so handing one out of the cache is a refcount bump
-//! and not a copy of the compiled program.
+//! `OnceLock::get_or_init` hands out a reference to the cached `Regex`, and that
+//! reference is what the match uses; see [`compiled`] for why a clone would be a
+//! different program.
 //!
 //! # Upstream's infinite loop
 //!
@@ -58,8 +59,7 @@
 //! instead) and a dropped phoneme is not.
 
 use regex::Regex;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::OnceLock;
 
 use super::rules;
 /// One rule: a pattern, how far it moves the position, and what it says.
@@ -80,25 +80,31 @@ pub struct Rule {
 
 /// Compiled regular expressions, one per rule, filled in on first use.
 ///
-/// Not a `LazyLock<Vec<Regex>>`: that would compile all 309 to answer a question
-/// about one. The key is the pattern itself rather than an index, because that is
-/// what the cache has to be looked up with — the rule carries its pattern, and an
-/// index would have to be threaded through every call for a lookup that the
-/// string already answers.
+/// Indexed by the rule's position in [`rules::RULES`], which is what
+/// [`rules::group`] hands out beside the group itself: the rule carries no index
+/// of its own, and an array slot needs one. An array of `OnceLock`s rather than a
+/// `LazyLock<Vec<Regex>>` because that would compile all 309 to answer a question
+/// about one; each slot compiles its pattern when first tried, and only then.
 ///
-/// The values are leaked so that they can be handed out by reference; see
-/// [`compiled`] for why a reference and not a clone, which is the difference
-/// between a match costing 60 ns and costing 3.5 µs.
-static CACHE: LazyLock<Mutex<HashMap<&'static str, &'static Regex>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The slot is where the `Regex` lives for the rest of the process, so
+/// `get_or_init` can hand out a reference; see [`compiled`] for why a reference
+/// and not a clone, which is the difference between a match costing 60 ns and
+/// costing 3.5 µs.
+static CACHE: [OnceLock<Option<Regex>>; rules::RULES.len()] =
+    [const { OnceLock::new() }; rules::RULES.len()];
 
 /// The compiled form of one rule's pattern, or `None` if it will not compile.
 ///
+/// `index` is the rule's position in [`rules::RULES`], which
+/// [`rules::group`]'s first element makes computable without a lookup. The slot
+/// is filled once: its `OnceLock` owns the `Regex`, so the reference handed back
+/// is valid for the life of the process.
+///
 /// `None` rather than a panic: this runs inside the wasm, where a panic takes the
-/// worker with it. It should not happen — the patterns come from upstream and
-/// `tests/headtts_en.rs` compiles all 309 of them — but the failure mode of a
-/// panic is a dead worker and the failure mode of `None` is a word read out
-/// letter by letter.
+/// worker with it. It should not happen — the patterns come from upstream and the
+/// `every_rule_compiles` test below compiles all 309 of them — but the failure
+/// mode of a panic is a dead worker and the failure mode of `None` is a word read
+/// out letter by letter.
 ///
 /// # Why this hands out a reference and not a clone
 ///
@@ -115,21 +121,10 @@ static CACHE: LazyLock<Mutex<HashMap<&'static str, &'static Regex>>> =
 /// rules, so a clone per rule costs ~180 µs per OOV word against ~6 µs. The first
 /// version of this function did clone, and this paragraph is what it cost —
 /// measured before and after, on the same corpus, by the numbers above.
-///
-/// Leaking is what makes the reference possible: the entry can never be removed,
-/// so its address is valid for the life of the process, and the cache is bounded
-/// by the rule table — 309 entries, at most, once each. A `LazyLock<Vec<...>>` of
-/// `OnceLock`s would avoid `Box::leak` and the `Mutex` together, but it would have
-/// to be indexed by something, and the rule carries its pattern rather than its
-/// index.
-fn compiled(pattern: &'static str) -> Option<&'static Regex> {
-    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(regex) = cache.get(pattern).copied() {
-        return Some(regex);
-    }
-    let regex: &'static Regex = Box::leak(Box::new(Regex::new(pattern).ok()?));
-    cache.insert(pattern, regex);
-    Some(regex)
+fn compiled(index: usize, pattern: &'static str) -> Option<&'static Regex> {
+    CACHE[index]
+        .get_or_init(|| Regex::new(pattern).ok())
+        .as_ref()
 }
 
 /// Fold a word into the alphabet the rules are written in.
@@ -234,7 +229,7 @@ fn scan(word: &str, phonemes: &mut String, hits: &mut Vec<(char, usize)>) -> Opt
             continue;
         }
 
-        let group = match rules::group(letter) {
+        let (base, group) = match rules::group(letter) {
             Some(group) => group,
             // No rules for this character: no phonemes either, and the position
             // still advances — upstream's `else { i++ }`.
@@ -252,7 +247,7 @@ fn scan(word: &str, phonemes: &mut String, hits: &mut Vec<(char, usize)>) -> Opt
 
         let mut matched = None;
         for (index, rule) in group.iter().enumerate() {
-            let Some(regex) = compiled(rule.regex) else {
+            let Some(regex) = compiled(base + index, rule.regex) else {
                 continue;
             };
             if regex.is_match(&anchor) {
@@ -345,18 +340,30 @@ mod tests {
 
     #[test]
     fn every_rule_compiles() {
-        // The cache hands out `None` for a pattern that will not compile, and a
-        // rule that does not compile is a rule that silently never fires. This is
-        // where that would be caught, rather than by a word sounding wrong three
-        // layers away.
-        for rule in rules::RULES {
+        // The cache answers `None` for a pattern that will not compile, and the
+        // scan treats that as "this rule does not apply" — a rule silently
+        // missing. This is where that would be caught, rather than by a word
+        // sounding wrong three layers away.
+        for (index, rule) in rules::RULES.iter().enumerate() {
             assert!(
-                Regex::new(rule.regex).is_ok(),
+                compiled(index, rule.regex).is_some(),
                 "{:?} is not a regular expression this crate accepts",
                 rule.regex
             );
         }
         assert_eq!(rules::RULES.len(), 309);
+
+        // The cache is indexed by the rule's position in `RULES`, so a group's
+        // reported offset has to be that position: an off-by-one would look up
+        // another rule's slot, and fill it with this rule's pattern.
+        for letter in 'A'..='Z' {
+            let (base, group) = rules::group(letter).expect("every letter has a group");
+            assert_eq!(
+                &rules::RULES[base..base + group.len()],
+                group,
+                "{letter}'s group does not start at the index it reports"
+            );
+        }
     }
 
     #[test]

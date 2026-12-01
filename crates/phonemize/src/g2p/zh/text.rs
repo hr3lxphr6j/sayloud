@@ -31,9 +31,7 @@
 //! order `ChinesePhonemizer.phonemize` uses, and it matters, because the numeral
 //! pass introduces Han characters that then belong to a Han run.
 
-use std::iter::once;
-
-use crate::provenance::SpannedText;
+use crate::provenance::{Emitted, SpannedText};
 use crate::text::is_js_whitespace;
 use crate::unicode::{self, CJK_COMPAT, CJK_EXT_A, CJK_UNIFIED};
 
@@ -96,25 +94,25 @@ pub fn map_punctuation(text: &str) -> String {
 pub fn map_punctuation_spanned(text: SpannedText) -> SpannedText {
     let mut text = text;
     text.map_chars(|ch| match ch {
-        '、' => ", ".chars().collect::<Vec<char>>(),
-        '，' => ". ".chars().collect::<Vec<char>>(),
-        '。' => ". ".chars().collect::<Vec<char>>(),
-        '．' => ". ".chars().collect::<Vec<char>>(),
-        '！' => "! ".chars().collect::<Vec<char>>(),
-        '：' => ": ".chars().collect::<Vec<char>>(),
-        '；' => "; ".chars().collect::<Vec<char>>(),
-        '？' => "? ".chars().collect::<Vec<char>>(),
-        '«' => " “".chars().collect::<Vec<char>>(),
-        '»' => "” ".chars().collect::<Vec<char>>(),
-        '《' => " “".chars().collect::<Vec<char>>(),
-        '》' => "” ".chars().collect::<Vec<char>>(),
-        '「' => " “".chars().collect::<Vec<char>>(),
-        '」' => "” ".chars().collect::<Vec<char>>(),
-        '【' => " “".chars().collect::<Vec<char>>(),
-        '】' => "” ".chars().collect::<Vec<char>>(),
-        '（' => " (".chars().collect::<Vec<char>>(),
-        '）' => ") ".chars().collect::<Vec<char>>(),
-        _ => once(ch).collect::<Vec<char>>(),
+        '、' => Emitted::Str(", "),
+        '，' => Emitted::Str(". "),
+        '。' => Emitted::Str(". "),
+        '．' => Emitted::Str(". "),
+        '！' => Emitted::Str("! "),
+        '：' => Emitted::Str(": "),
+        '；' => Emitted::Str("; "),
+        '？' => Emitted::Str("? "),
+        '«' => Emitted::Str(" “"),
+        '»' => Emitted::Str("” "),
+        '《' => Emitted::Str(" “"),
+        '》' => Emitted::Str("” "),
+        '「' => Emitted::Str(" “"),
+        '」' => Emitted::Str("” "),
+        '【' => Emitted::Str(" “"),
+        '】' => Emitted::Str("” "),
+        '（' => Emitted::Str(" ("),
+        '）' => Emitted::Str(") "),
+        _ => Emitted::One(ch),
     });
     text.trim();
     text

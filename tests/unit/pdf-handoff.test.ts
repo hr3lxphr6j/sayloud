@@ -3,11 +3,10 @@ import { fakeBrowser } from 'wxt/testing/fake-browser';
 import {
   createPdfHandoff,
   decideActivation,
-  decodeBase64,
-  encodeBase64,
   type TabScriptingApi,
   type TabsApi,
 } from '~/lib/pdf/handoff';
+import { takePdfBase64 } from '~/lib/pdf/tab';
 
 const VIEWER_URL = 'chrome-extension://abc/pdf-viewer.html';
 
@@ -121,39 +120,13 @@ describe('decideActivation', () => {
   });
 });
 
-describe('base64', () => {
-  function bytes(...values: number[]): ArrayBuffer {
-    return new Uint8Array(values).buffer;
-  }
-
-  it('round-trips an empty buffer', () => {
-    expect(new Uint8Array(decodeBase64(encodeBase64(bytes()))).byteLength).toBe(0);
-  });
-
-  it('round-trips bytes that are not ASCII', () => {
-    const original = bytes(0, 1, 0x7f, 0x80, 0xff, 0x25);
-    expect([...new Uint8Array(decodeBase64(encodeBase64(original)))]).toEqual([
-      0, 1, 0x7f, 0x80, 0xff, 0x25,
-    ]);
-  });
-
-  it('round-trips a buffer larger than one chunk', () => {
-    // The encoder walks the buffer in 0x8000-byte slices; a buffer that is one
-    // byte past a chunk boundary is where an off-by-one would drop or repeat.
-    const original = new Uint8Array(0x8000 + 1).map((_, index) => index % 256);
-    const decoded = new Uint8Array(decodeBase64(encodeBase64(original.buffer)));
-    expect(decoded.byteLength).toBe(original.byteLength);
-    expect(decoded).toEqual(original);
-  });
-});
-
 describe('createPdfHandoff', () => {
   function handoff(result: unknown, reject = false) {
     const executeScript = reject
       ? vi.fn(() => Promise.reject(new Error('cannot inject')))
       : vi.fn(() => Promise.resolve([{ result }]));
     const scripting: TabScriptingApi = { executeScript };
-    const create = vi.fn(() => Promise.resolve({}));
+    const create = vi.fn((options: { url: string }) => Promise.resolve(options));
     const tabs: TabsApi = { create };
     return {
       handoff: createPdfHandoff({ scripting, tabs, viewerUrl: VIEWER_URL }),
@@ -177,6 +150,28 @@ describe('createPdfHandoff', () => {
     // Not a dead end: the viewer says the document could not be read and
     // offers the file picker, which is the failure the user can act on.
     const { handoff: pdf, create } = handoff(undefined);
+    await pdf.openInViewer(7);
+    expect(create).toHaveBeenCalledWith({ url: `${VIEWER_URL}#missing` });
+  });
+
+  it('stages the base64 the tab sent, untouched', async () => {
+    // The bytes cross every boundary as base64 anyway; decoding them in the
+    // worker only to encode them again would be two copies of the document.
+    const encoded = 'JVBERi0xLjQK';
+    const { handoff: pdf, create } = handoff(encoded);
+
+    await pdf.openInViewer(7);
+
+    const opened = create.mock.calls[0]?.[0] as { url: string } | undefined;
+    const url = opened?.url ?? '';
+    const id = url.slice(url.indexOf('#') + 1);
+    expect(id).not.toBe('');
+    expect(id).not.toBe('missing');
+    expect(takePdfBase64(id)).toBe(encoded);
+  });
+
+  it('opens the viewer on a missing document when the tab cannot be read', async () => {
+    const { handoff: pdf, create } = handoff(undefined, true);
     await pdf.openInViewer(7);
     expect(create).toHaveBeenCalledWith({ url: `${VIEWER_URL}#missing` });
   });

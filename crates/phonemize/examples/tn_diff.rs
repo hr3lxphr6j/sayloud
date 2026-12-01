@@ -310,7 +310,7 @@ impl Reading {
 
 fn read(side: &Side, lang: Lang, input: &str) -> Reading {
     match tn::normalize(input, lang, Some(side.get(lang))) {
-        Ok(text) => Reading::Text(text.into_owned()),
+        Ok(text) => Reading::Text(text.text.into_owned()),
         Err(error) => Reading::Error(error.to_string()),
     }
 }

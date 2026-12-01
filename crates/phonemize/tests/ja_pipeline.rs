@@ -629,3 +629,47 @@ fn probe_how_segmenter_handles_rare_marks() {
         }
     }
 }
+
+/// A sentence with a symbol in it and no numeral is not a "no path".
+///
+/// `report_unread` warns `tn-no-path` when the text came back unchanged from an
+/// engine that was supposed to read something. It used to decide "the engine ran"
+/// from `engine.is_some()`, and `should_normalize` is what actually decides: a
+/// Japanese sentence with no `char::is_numeric` in it never reaches the tagger, so
+/// the unchanged text means the engine declined to look, not that it looked and
+/// found nothing. `$` is the shape that made the difference visible — it is an
+/// `UNREAD_SYMBOLS` entry, so it satisfies the warning's own "something would be
+/// lost" test while giving the engine nothing to read.
+#[test]
+fn a_symbol_with_no_numeral_is_not_a_tn_no_path() {
+    let Some(segmenter) = segmenter() else {
+        return;
+    };
+    let Some(tn) = common::japanese_tn() else {
+        return;
+    };
+
+    for input in ["これは$です", "A = B です"] {
+        let result = phonemize::pipeline::phonemize_ja(input, &segmenter, None, Some(&tn))
+            .unwrap_or_else(|error| panic!("{input:?}: {error}"));
+
+        assert!(
+            result
+                .warnings
+                .iter()
+                .all(|warning| !warning.starts_with("tn-no-path")),
+            "{input:?} was reported as an engine that found no path: {:?}",
+            result.warnings
+        );
+        // The symbol channel still fires: `$` has no reading, and that is worth
+        // saying whether or not the engine was asked.
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.starts_with("unread-symbol")),
+            "{input:?} lost a symbol with nothing said: {:?}",
+            result.warnings
+        );
+    }
+}

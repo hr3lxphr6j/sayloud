@@ -8,9 +8,9 @@ import { ModelStore } from '~/lib/models/store';
 import { isCachePolicyRequest, isModelSourceRequest } from '~/lib/offscreen-protocol';
 import { isOpenSettingsMessage, openSettingsFor } from '~/lib/open-settings';
 import { PDF_VIEWER_PATH, syncPdfIntercept } from '~/lib/pdf/dnr';
-import { createPdfHandoff, decideActivation, encodeBase64 } from '~/lib/pdf/handoff';
+import { createPdfHandoff, decideActivation } from '~/lib/pdf/handoff';
 import { isPdfBytesRequest, PDF_BYTES, PDF_MISSING } from '~/lib/pdf/protocol';
-import { isOwnViewerUrl, takePdfBytes } from '~/lib/pdf/tab';
+import { isOwnViewerUrl, takePdfBase64 } from '~/lib/pdf/tab';
 import { PORT_NAME } from '~/lib/port';
 import type { RouterPort } from '~/lib/router';
 import { isOwnNonTabSender, isOwnSender, onAsyncMessage } from '~/lib/runtime';
@@ -145,9 +145,12 @@ export default defineBackground(() => {
   // The viewer's one-shot request for the document the toolbar handed it.
   //
   // The bytes reached this worker from the PDF's own tab (see `activate`), and
-  // this is the only context that can hold them while the new tab boots. The
-  // reply goes through `sendResponse` and the listener keeps the channel open
-  // for it — the viewer's 2 s timeout assumes an answer, not a dropped message.
+  // this is the only context that can hold them while the new tab boots. They
+  // are held as the base64 text they arrived as, so this answers with the same
+  // string the tab produced — no decode and no re-encode on the way through.
+  // The reply goes through `sendResponse` and the listener keeps the channel
+  // open for it — the viewer's 2 s timeout assumes an answer, not a dropped
+  // message.
   //
   // Only the viewer page may claim them: `isOwnViewerUrl` names this
   // extension's own `pdf-viewer.html`, so neither another extension's viewer
@@ -155,8 +158,8 @@ export default defineBackground(() => {
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isOwnSender(sender) || !isOwnViewerUrl(sender.url ?? '')) return;
     if (!isPdfBytesRequest(message)) return;
-    const bytes = takePdfBytes(message.id);
-    sendResponse(bytes ? { type: PDF_BYTES, bytes: encodeBase64(bytes) } : { type: PDF_MISSING });
+    const encoded = takePdfBase64(message.id);
+    sendResponse(encoded ? { type: PDF_BYTES, bytes: encoded } : { type: PDF_MISSING });
     return true;
   });
 

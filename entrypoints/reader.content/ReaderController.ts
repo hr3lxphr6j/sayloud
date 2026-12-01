@@ -80,6 +80,15 @@ const DEFAULT_RATE = 1;
 /** A port that dies because the worker is busy must not spin forever. */
 const MAX_RECONNECTS = 5;
 const RECONNECT_DELAY_MS = 250;
+/**
+ * The longest gap between two reconnects.
+ *
+ * Doubling from {@link RECONNECT_DELAY_MS} spreads the five tries over 250,
+ * 500, 1000, 2000 and 4000 ms — about 7.75 s. A recycled worker is usually
+ * back within a second, so the first retries stay quick, while the later ones
+ * stop hammering a worker that is not coming back.
+ */
+const MAX_RECONNECT_DELAY_MS = RECONNECT_DELAY_MS * 2 ** (MAX_RECONNECTS - 1);
 
 /** Clicks on these belong to the page, not to "read from here". */
 const INTERACTIVE = 'a, button, input, textarea, select, [contenteditable], [role="button"]';
@@ -153,6 +162,15 @@ export class ReaderController {
   /** Whether the page follows the sentence being read. */
   private autoScroll = true;
   private port: Port | null = null;
+  /**
+   * Whether a `connect()` is running right now.
+   *
+   * A port that refuses its very first message sends `post` down the recovery
+   * path, and that path connects again — which posts again. Both calls are
+   * synchronous, so without this guard the retry is a recursion that ends when
+   * the stack does, not when the worker is ready.
+   */
+  private connecting = false;
   private reconnects = 0;
   private reconnectTimer: number | null = null;
   private scrollTimer: number | null = null;
@@ -256,7 +274,24 @@ export class ReaderController {
    * reader who paused for a minute should still find their place.
    */
   connect(): void {
-    if (this.port || this.disposed) return;
+    if (this.port || this.disposed || this.connecting) return;
+
+    this.connecting = true;
+    try {
+      this.openPort();
+    } finally {
+      // Released even when `browser.runtime.connect` throws, so the scheduled
+      // retry is free to try again.
+      this.connecting = false;
+    }
+  }
+
+  /** Open a port and introduce the document; `connect` owns the guard. */
+  private openPort(): void {
+    // Whatever is here is hung up rather than forgotten: Chrome keeps the
+    // worker's half of a port alive until someone disconnects, so a controller
+    // that reconnected on top of one would leave a listener behind per retry.
+    this.dropPort();
 
     let port: Port;
     try {
@@ -292,7 +327,16 @@ export class ReaderController {
     // `sync` first: it tells the engine which document this is, and makes it
     // re-announce the current state when it already has this session. It also
     // answers when the engine has nothing — see `session-lost` below.
-    this.post({ type: 'sync', docId: this.docId });
+    //
+    // Sent through `tryPost`, not `post`: a port created a line ago that already
+    // refuses a message is not a stale port worth resending to, it is a worker
+    // that is not accepting connections at all. `post` answers that by opening
+    // another connection, from inside this one, forever.
+    if (!this.tryPost({ type: 'sync', docId: this.docId })) {
+      this.dropPort();
+      this.scheduleReconnect();
+      return;
+    }
     if (this.loaded) return;
 
     this.sendLoad(0);
@@ -317,8 +361,10 @@ export class ReaderController {
    */
   private sendLoad(startIndex: number, resume = false): void {
     if (!this.doc) return;
-    this.loaded = true;
-    this.post({
+    // `loaded` means "the engine has this document", so it may only be set when
+    // a port took the command. A load dropped on a dead port has to be sent
+    // again by the next connection, which skips it while this is true.
+    this.loaded = this.post({
       type: 'load',
       sentences: toEngineSentences(this.doc.sentences),
       startIndex,
@@ -355,6 +401,11 @@ export class ReaderController {
   }
 
   dispose(): void {
+    // `pagehide` and the close button both get here, and WXT calls `remove`
+    // again when the context is invalidated. Tearing down twice is harmless but
+    // pointless, and the second pass would act on state the first one already
+    // released.
+    if (this.disposed) return;
     this.disposed = true;
 
     // Stop playback before cleaning up: when the page navigates away, the
@@ -364,6 +415,10 @@ export class ReaderController {
       this.tryPost({ type: 'stop' });
     }
 
+    // The listeners go before the caption window does: closing it reports
+    // `open: false` through `setCaptionOpen`, and a listener woken in the
+    // middle of teardown would be handed a controller that is already dead.
+    this.listeners.clear();
     this.caption.close();
     this.unsubscribeSettings?.();
     this.unsubscribeSettings = null;
@@ -375,24 +430,19 @@ export class ReaderController {
     this.resizeTimer = null;
     if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
-    try {
-      this.port?.disconnect();
-    } catch {
-      // Already gone with the worker.
-    }
-    this.port = null;
+    this.dropPort();
     this.highlighter.dispose();
-    this.listeners.clear();
   }
 
-  private post(command: EngineCommand): void {
+  /** Send a command, reopening a port that turns out to be stale. */
+  private post(command: EngineCommand): boolean {
     if (!this.port) this.connect();
 
-    if (this.tryPost(command)) return;
+    if (this.tryPost(command)) return true;
 
     if (this.contextGone()) {
       this.orphan();
-      return;
+      return false;
     }
 
     // A stale port is the one failure here that a new connection fixes, and the
@@ -400,9 +450,28 @@ export class ReaderController {
     // dropping it is indistinguishable from a bar that ignores clicks. That is
     // the whole symptom — no error, no effect, and nothing to retry by hand.
     console.warn('[SayLoud] the port was stale; reconnecting and resending');
-    this.port = null;
+    this.dropPort();
     this.connect();
-    if (!this.tryPost(command)) this.scheduleReconnect();
+    if (this.tryPost(command)) return true;
+    this.scheduleReconnect();
+    return false;
+  }
+
+  /**
+   * Forget the current port, hanging up on it first.
+   *
+   * Worth doing even for a port that is already dead: the call may throw, and
+   * the worker's own `onDisconnect` is what frees its side.
+   */
+  private dropPort(): void {
+    const port = this.port;
+    this.port = null;
+    if (!port) return;
+    try {
+      port.disconnect();
+    } catch {
+      // Already gone with the worker.
+    }
   }
 
   /** Send once, reporting whether the port took it. */
@@ -450,22 +519,32 @@ export class ReaderController {
   }
 
   private scheduleReconnect(): void {
+    // Disposed comes first: a dead controller must not call into the extension
+    // API at all, and "the context is gone" would otherwise be reported as a
+    // fresh orphan on a page this reader has already left.
+    if (this.disposed || this.reconnectTimer !== null) return;
     // An orphaned reader can never reach anything again, and a retry loop would
     // only hide that from the person waiting on it.
     if (this.contextGone()) {
       this.orphan();
       return;
     }
-    if (this.disposed || this.reconnectTimer !== null) return;
     if (this.reconnects >= MAX_RECONNECTS) return;
+
     this.reconnects += 1;
+    // 250, 500, 1000, 2000, 4000 ms: quick while a restarted worker is likely
+    // to answer, patient once it is not.
+    const delay = Math.min(MAX_RECONNECT_DELAY_MS, RECONNECT_DELAY_MS * 2 ** (this.reconnects - 1));
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
-    }, RECONNECT_DELAY_MS);
+    }, delay);
   }
 
   private onEvent(message: unknown): void {
+    // A message already in flight when the reader was closed: the port is gone
+    // and so is everything this would touch (highlight, caption, listeners).
+    if (this.disposed) return;
     if (!message || typeof message !== 'object') return;
     const event = message as EngineEvent;
 
@@ -578,12 +657,20 @@ export class ReaderController {
   }
 
   private setCaptionOpen(open: boolean): void {
+    // The window's own `requestWindow()` promise settles after teardown too,
+    // which is not a reason to redraw a reader that no longer exists.
+    if (this.disposed) return;
     if (open === this.state.captionOpen) return;
     this.setState({ ...this.state, captionOpen: open });
   }
 
   /** Take a settings change: the language the window reads in, and auto-scrolling. */
   private applySettings(settings: Settings): void {
+    // The constructor's `load()` answers long after the reader was built, and
+    // the subscription can fire late enough to cross a teardown. Applying it
+    // then would re-align the page and bind a `scroll` listener that nothing
+    // ever removes.
+    if (this.disposed) return;
     this.t = createTranslator(resolveLang(settings.uiLang, navigator.language));
     this.setAutoScroll(settings.autoScroll);
 

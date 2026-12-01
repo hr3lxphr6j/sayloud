@@ -12,11 +12,11 @@
  * `OffscreenManager` do, so the branches are unit-tested without a browser.
  * What cannot be narrowed away is the page side: a function passed to
  * `scripting.executeScript({ func })` is serialised and run in the tab, so it
- * cannot close over anything in this module — not even `encodeBase64`. The two
- * base64 loops are deliberately separate copies.
+ * cannot close over anything in this module — not even `btoa`. The page's own
+ * base64 loop is therefore written out there rather than shared.
  */
 
-import { isOwnViewerUrl, isPdfTab, stagePdfBytes } from './tab';
+import { isOwnViewerUrl, isPdfTab, stagePdfBase64 } from './tab';
 
 /** The viewer's hash when the document could not be fetched at all. */
 const MISSING_PDF = 'missing';
@@ -134,15 +134,18 @@ export function createPdfHandoff({ scripting, tabs, viewerUrl }: PdfHandoffDeps)
    * file picker, which is the failure the user can act on.
    */
   async function openInViewer(tabId: number): Promise<void> {
-    let bytes: ArrayBuffer | null = null;
+    let encoded: string | null = null;
     try {
-      bytes = await readPdfInTab(tabId);
+      encoded = await readPdfInTab(tabId);
     } catch (error) {
       console.warn('[SayLoud] cannot fetch the pdf from this tab', error);
     }
 
-    const hash = bytes ? stagePdfBytes(bytes) : MISSING_PDF;
-    await tabs.create({ url: `${viewerUrl}#${hash}` });
+    // The text is staged as it arrived: base64 is what the viewer decodes, and
+    // decoding it here only to encode it again is two copies of a document the
+    // worker does not have to understand.
+    const hash = encoded === null ? null : stagePdfBase64(encoded);
+    await tabs.create({ url: `${viewerUrl}#${hash ?? MISSING_PDF}` });
   }
 
   /**
@@ -151,9 +154,10 @@ export function createPdfHandoff({ scripting, tabs, viewerUrl }: PdfHandoffDeps)
    * It has to be the page that fetches: the document is same-origin there, the
    * session cookies are already sent, and `file:` is reachable at all only
    * through the tab's own access. The result is base64 because an
-   * `executeScript` result is JSON-serialised and an `ArrayBuffer` is not.
+   * `executeScript` result is JSON-serialised and an `ArrayBuffer` is not — and
+   * it stays base64 from here to the viewer.
    */
-  async function readPdfInTab(tabId: number): Promise<ArrayBuffer> {
+  async function readPdfInTab(tabId: number): Promise<string> {
     const [injection] = await scripting.executeScript({
       target: { tabId },
       func: readDocumentInPage,
@@ -162,36 +166,10 @@ export function createPdfHandoff({ scripting, tabs, viewerUrl }: PdfHandoffDeps)
     if (typeof encoded !== 'string' || encoded.length === 0) {
       throw new Error('the tab returned no pdf bytes');
     }
-    return decodeBase64(encoded);
+    return encoded;
   }
 
   return { contentTypeOf, openInViewer };
-}
-
-/**
- * `runtime.sendMessage` is JSON-only, so the bytes travel as base64.
- *
- * The viewer decodes this back into the `ArrayBuffer` it opens. Chunked
- * `fromCharCode` avoids spreading a multi-megabyte array into an argument list.
- */
-export function encodeBase64(bytes: ArrayBuffer): string {
-  const octets = new Uint8Array(bytes);
-  let binary = '';
-  const chunk = 0x8000;
-  for (let index = 0; index < octets.byteLength; index += chunk) {
-    binary += String.fromCharCode(...octets.subarray(index, index + chunk));
-  }
-  return btoa(binary);
-}
-
-/** The other end of `encodeBase64`, for the viewer's own `#…` bytes. */
-export function decodeBase64(encoded: string): ArrayBuffer {
-  const binary = atob(encoded);
-  const octets = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    octets[index] = binary.charCodeAt(index);
-  }
-  return octets.buffer;
 }
 
 /**
@@ -214,8 +192,9 @@ function contentTypeInPage(): string {
  *
  * `credentials: 'include'` keeps the request identical to the one that loaded
  * the document, so a PDF behind a session cookie is readable too. The base64
- * loop is a copy of `encodeBase64`'s rather than a call to it: this function is
- * serialised into the page, where `encodeBase64` does not exist.
+ * loop is the only one in this module now — it runs in the page, where nothing
+ * from the worker exists — and its chunked `fromCharCode` avoids spreading a
+ * multi-megabyte array into an argument list.
  */
 async function readDocumentInPage(): Promise<string> {
   const response = await fetch(location.href, { credentials: 'include' });

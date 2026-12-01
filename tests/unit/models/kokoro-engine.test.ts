@@ -11,11 +11,31 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { voiceKey } from '~/lib/models/downloader';
 import { KOKORO_82M } from '~/lib/models/registry';
 
-const { fromPretrained } = vi.hoisted(() => ({ fromPretrained: vi.fn() }));
+const { fromPretrained, TWIN_MODEL_ID } = vi.hoisted(() => ({
+  fromPretrained: vi.fn(),
+  TWIN_MODEL_ID: 'kokoro-82m-twin',
+}));
 
 vi.mock('kokoro-js', () => ({
   KokoroTTS: { from_pretrained: fromPretrained },
 }));
+
+/**
+ * A second model in the registry, because "the model changed" needs two.
+ *
+ * Tier ids are family-scoped — `fp32` is every Kokoro model's — so the reuse
+ * check cannot be tested while the registry holds one model: comparing the tier
+ * and comparing the model look identical.
+ */
+vi.mock('~/lib/models/registry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('~/lib/models/registry')>();
+  const twin = { ...actual.KOKORO_82M, id: TWIN_MODEL_ID, repo: 'onnx-community/Kokoro-82M-twin' };
+  return {
+    ...actual,
+    MODELS: [...actual.MODELS, twin],
+    modelById: (id: string) => (id === twin.id ? twin : actual.modelById(id)),
+  };
+});
 
 const { KokoroEngine } = await import('~/lib/models/kokoro-engine');
 
@@ -151,6 +171,19 @@ describe('KokoroEngine.load', () => {
     expect(fromPretrained).toHaveBeenCalledTimes(1);
   });
 
+  it('rebuilds when the model changed but the tier id did not', async () => {
+    // Same device, same tier id (`fp32` is family-scoped), different weights: a
+    // reuse check that compares only the tier would speak the second model with
+    // the first model's 325 MB session.
+    fromPretrained.mockResolvedValue(fakeSession().session);
+    const engine = new KokoroEngine();
+
+    await engine.load('kokoro-82m', 'fp32', 'wasm');
+    await engine.load(TWIN_MODEL_ID, 'fp32', 'wasm');
+
+    expect(fromPretrained).toHaveBeenCalledTimes(2);
+  });
+
   it('rebuilds when the device changed', async () => {
     fromPretrained.mockResolvedValue(fakeSession().session);
     const engine = new KokoroEngine();
@@ -159,6 +192,24 @@ describe('KokoroEngine.load', () => {
     await engine.load('kokoro-82m', 'fp32', 'wasm');
 
     expect(fromPretrained).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets go of a session that finishes loading after dispose', async () => {
+    const pending = deferred<unknown>();
+    fromPretrained.mockReturnValueOnce(pending.promise);
+
+    const engine = new KokoroEngine();
+    const loading = engine.load('kokoro-82m', 'fp32', 'webgpu');
+    engine.dispose();
+
+    const session = fakeSession();
+    pending.resolve(session.session);
+
+    // The load was superseded by the dispose, so nobody can reach the session
+    // it built: it has to dispose itself rather than hold its weights for the
+    // life of the document.
+    await expect(loading).rejects.toThrow('superseded');
+    expect(session.dispose).toHaveBeenCalledTimes(1);
   });
 
   it('does not reuse a session after dispose', async () => {
@@ -352,6 +403,32 @@ describe('KokoroEngine voice loading', () => {
 
     expect(matched).toEqual([voiceKey(KOKORO_82M, 'zf_xiaoyi')]);
     vi.unstubAllGlobals();
+  });
+
+  it('retries a voice that failed instead of keeping its rejection', async () => {
+    // A voice file fails for reasons that go away — a cache bucket that had not
+    // been written yet, a mirror that answered 502 — and the sentence after it
+    // deserves a fetch rather than the same rejection for the life of the
+    // document.
+    let attempts = 0;
+    const loadVoice = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('the voice file is missing');
+      return new Float32Array(256 * 510);
+    });
+    const session = speakingSession();
+    fromPretrained.mockResolvedValue(session.session);
+    const engine = new KokoroEngine({ loadVoice });
+    await engine.load('kokoro-82m', 'fp32', 'wasm');
+
+    await expect(engine.synthesize(1, [{ ipa: 'həlˈoʊ' }], 'af_heart', 'en-US')).rejects.toThrow(
+      'missing'
+    );
+    await expect(
+      engine.synthesize(2, [{ ipa: 'həlˈoʊ' }], 'af_heart', 'en-US')
+    ).resolves.toBeDefined();
+
+    expect(loadVoice).toHaveBeenCalledTimes(2);
   });
 });
 

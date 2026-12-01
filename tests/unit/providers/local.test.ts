@@ -29,9 +29,18 @@ class FakeEngine implements OnDeviceEngine {
   disposed = 0;
   /** Thrown by `load` when set; null means it succeeds. */
   failure: Error | null = null;
+  /**
+   * Held by each `load` in turn, for a test that has to order two failures.
+   *
+   * A single promise would let both calls fail together, which is the one
+   * ordering the race being tested cannot happen in.
+   */
+  readonly gates: Array<Promise<void>> = [];
 
   async load(): Promise<DeviceInfo> {
     this.loads += 1;
+    const gate = this.gates.shift();
+    if (gate) await gate;
     if (this.failure) throw this.failure;
     return { device: 'webgpu', sessionInitMs: 1 };
   }
@@ -54,6 +63,15 @@ function deadWorkerError(message = 'the GPU process went away'): Error {
 
 function request(text = 'hello'): SynthesizeRequest {
   return { text, voiceId: 'af_heart', signal: new AbortController().signal };
+}
+
+/** A promise whose settling this test decides. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
 }
 
 /** A provider whose tier is on disk, with engines built by `makeEngine`. */
@@ -108,6 +126,40 @@ describe('LocalProvider', () => {
     // The next sentence must not be answered by the engine that just died.
     await expect(provider.synthesize(request(), CONFIG)).resolves.toBeDefined();
     expect(engines).toHaveLength(2);
+  });
+
+  it('does not drop a newer engine when a stale failure arrives late', async () => {
+    // Two sentences can share one engine. The first failure clears the record so
+    // the next sentence builds a fresh engine; the second failure belongs to the
+    // engine that is already gone, and clearing the record with *that* one would
+    // drop the fresh engine — its two workers unreachable, never terminated.
+    const first = deferred();
+    const second = deferred();
+    const { provider, engines } = setup((index) => {
+      const engine = new FakeEngine();
+      if (index === 0) {
+        engine.failure = deadWorkerError();
+        engine.gates.push(first.promise, second.promise);
+      }
+      return engine;
+    });
+
+    const staleOne = provider.synthesize(request('one'), CONFIG);
+    const staleTwo = provider.synthesize(request('two'), CONFIG);
+
+    // The first sentence's failure lands, and the next one rebuilds.
+    first.resolve();
+    await expect(staleOne).rejects.toMatchObject({ code: 'model-load-failed' });
+    await expect(provider.synthesize(request('three'), CONFIG)).resolves.toBeDefined();
+    expect(engines).toHaveLength(2);
+
+    // Now the second sentence's failure, from the engine that was already gone.
+    second.resolve();
+    await expect(staleTwo).rejects.toMatchObject({ code: 'model-load-failed' });
+
+    await expect(provider.synthesize(request('four'), CONFIG)).resolves.toBeDefined();
+    expect(engines).toHaveLength(2);
+    expect(engines[1]?.loads).toBe(2);
   });
 
   it('keeps the engine when the failure is not about the worker', async () => {

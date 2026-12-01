@@ -29,8 +29,9 @@ import { createTranslator, type Lang, resolveLang } from '~/lib/i18n';
 import { isInterceptHash, parseInterceptedUrl } from '~/lib/pdf/dnr';
 import type { EmbedBlock, EmbedRect, EmbedRun } from '~/lib/pdf/embed/blocks';
 import {
-  closePdfDocuments,
+  closePdfDocument,
   createPdfEngine,
+  destroyPdfEngine,
   type EmbedEngine,
   EmbedOpenError,
   isPasswordError,
@@ -194,6 +195,8 @@ interface PdfSession {
    * call to outside EmbedPDF's current reconciliation pass.
    */
   initialZoomApplied: boolean;
+  /** The pending deferred `zoomTo(1)`; cleared when the document is replaced. */
+  zoomTimer: number | null;
 }
 
 /** The state a document starts from, which is also the state a reset returns to. */
@@ -220,6 +223,7 @@ function createSession(): PdfSession {
     passwordResolve: null,
     passwordAttempts: 0,
     initialZoomApplied: false,
+    zoomTimer: null,
   };
 }
 
@@ -273,6 +277,7 @@ function show(notice: Notice): void {
  */
 function start(): void {
   document.addEventListener('keydown', handleKeydown);
+  window.addEventListener('pagehide', handlePageHide);
   // The chrome is drawn before the settings answer so the picker is not
   // blocked on storage; the language arrives as soon as it does.
   settings
@@ -376,13 +381,22 @@ async function pickFile(file: File): Promise<void> {
 
 async function openBytes(bytes: ArrayBuffer, name: string): Promise<void> {
   const run = ++generation;
-  resetDocument();
+  const closed = resetDocument();
   show('opening');
 
   if (bytes.byteLength === 0) {
     show('empty');
     return;
   }
+
+  // The previous document is out of PDFium before the next one goes in. The
+  // close is asynchronous (the engine has to free the document's memory and
+  // the plugin has to drop it from its state), and an open that lands in the
+  // middle of it is a second document in a plugin that is still tearing the
+  // first one down. `closed` never rejects — `closePdfDocument` reports its own
+  // failure — so awaiting it cannot turn into an unhandled rejection.
+  await closed;
+  if (run !== generation) return;
 
   try {
     await ensureEngine();
@@ -456,7 +470,10 @@ function handleViewerApi(api: ViewerApi | null): void {
   //      Deferring by one task breaks the cycle.
   if (api && !session.initialZoomApplied) {
     session.initialZoomApplied = true;
-    window.setTimeout(() => api.zoomTo(1), 0);
+    session.zoomTimer = window.setTimeout(() => {
+      session.zoomTimer = null;
+      api.zoomTo(1);
+    }, 0);
   }
 }
 
@@ -546,22 +563,29 @@ async function openPending(run: number): Promise<void> {
   try {
     result = await openWithPassword(file, run);
   } catch (error) {
+    // Whatever the outcome, this run must leave no document behind — and only
+    // its own. A stale run closing "the open documents" would close the one the
+    // run that replaced it just opened.
+    await closePdfDocument(registry, abandonedDocumentId(error));
     if (run !== generation) return;
-    await closePdfDocuments(registry);
-    if (error === 'cancelled') show('pick');
+    if (error instanceof PasswordCancelled) show('pick');
     else {
       console.error('[SayLoud] cannot open the pdf', error);
       show('missing');
     }
     return;
   } finally {
-    session.passwordAttempts = 0;
-    chrome = { ...chrome, password: null };
-    drawChrome();
+    // Only the run that still owns the page clears the prompt: a stale run's
+    // cleanup here would wipe the prompt the run that replaced it is showing.
+    if (run === generation) {
+      session.passwordAttempts = 0;
+      chrome = { ...chrome, password: null };
+      drawChrome();
+    }
   }
 
   if (run !== generation) {
-    await closePdfDocuments(registry);
+    await closePdfDocument(registry, result.documentId);
     return;
   }
 
@@ -580,6 +604,27 @@ async function openPending(run: number): Promise<void> {
     return;
   }
   drawChrome();
+}
+
+/**
+ * A password prompt the reader walked away from.
+ *
+ * The open it belonged to is abandoned, but PDFium still holds the document
+ * the password was asked for, so the id travels with the failure: it is the
+ * only handle the cleanup has.
+ */
+class PasswordCancelled extends Error {
+  constructor(readonly documentId: string | null) {
+    super('cancelled');
+    this.name = 'PasswordCancelled';
+  }
+}
+
+/** The document a failed open left in PDFium, if it got that far. */
+function abandonedDocumentId(error: unknown): string | null {
+  if (error instanceof EmbedOpenError) return error.documentId;
+  if (error instanceof PasswordCancelled) return error.documentId;
+  return null;
 }
 
 /**
@@ -612,8 +657,7 @@ async function openWithPassword(
       if (session.passwordAttempts >= MAX_PASSWORD_ATTEMPTS) throw error;
 
       password = await askPassword();
-      if (run !== generation) throw 'cancelled';
-      if (password === null) throw 'cancelled';
+      if (run !== generation || password === null) throw new PasswordCancelled(documentId);
       session.passwordAttempts += 1;
     }
   }
@@ -845,6 +889,20 @@ function clearSearchTimer(): void {
   session.searchTimer = null;
 }
 
+/**
+ * Cancel the deferred `zoomTo(1)` a replaced document no longer needs.
+ *
+ * The timer exists to leave EmbedPDF's current reconciliation pass, so it holds
+ * an `api` that belongs to the document being torn down. Left to fire, it would
+ * zoom a viewer whose document is already closed and set `initialZoomApplied`
+ * on a session nobody reads.
+ */
+function clearZoomTimer(): void {
+  if (session.zoomTimer === null) return;
+  window.clearTimeout(session.zoomTimer);
+  session.zoomTimer = null;
+}
+
 /** Open the search bar (or just put the caret back in it). */
 function openSearch(): void {
   if (!chrome.open) return;
@@ -979,7 +1037,13 @@ function handleKeydown(event: KeyboardEvent): void {
 function askPassword(): Promise<string | null> {
   return new Promise((resolve) => {
     session.passwordResolve = resolve;
-    chrome = { ...chrome, password: { wrong: session.passwordAttempts > 0 } };
+    // `attempt` is the number of prompts already answered for this document, so
+    // it is a new key on every rejection: the card remounts, and the password
+    // that was just refused does not sit in the field for the third try.
+    chrome = {
+      ...chrome,
+      password: { wrong: session.passwordAttempts > 0, attempt: session.passwordAttempts },
+    };
     drawChrome();
   });
 }
@@ -1011,17 +1075,23 @@ function closeReader(): void {
  * answered or the open awaiting it never settles, the controller owns listeners
  * and a port that are not garbage collected, the debounce holds a live timer
  * id, and the worker still holds the old document.
+ *
+ * The returned promise is the close of that old document, which the caller
+ * waits for before opening the next one: the plugin closes asynchronously, and
+ * an open that arrives first would be a second document in a plugin that is
+ * still tearing the first one down.
  */
-function resetDocument(): void {
+function resetDocument(): Promise<void> {
+  // Both ids live in the session that is about to be replaced.
+  const previousDocumentId = session.currentDocumentId;
   answerPassword(null);
   session.unsubscribeController?.();
   session.unsubscribeController = null;
   session.controller?.dispose();
-  // Cleared before the state is replaced: the id lives in the old session.
   clearSearchTimer();
+  clearZoomTimer();
   session = createSession();
   render(null, host);
-  void closePdfDocuments(registry);
   chrome = {
     ...chrome,
     open: false,
@@ -1030,6 +1100,24 @@ function resetDocument(): void {
     total: 0,
     search: EMPTY_SEARCH,
   };
+  return closePdfDocument(registry, previousDocumentId);
+}
+
+/**
+ * Give PDFium's heap back when the page is going away.
+ *
+ * `pagehide` rather than `beforeunload`: the latter is skipped on some
+ * navigations and keeps a page out of the back/forward cache. A page going
+ * *into* that cache is still alive — `persisted` says so — and destroying its
+ * engine would leave it broken when the browser brings it back, so only a real
+ * teardown releases anything; a cached page keeps its wasm and is restored as
+ * it was.
+ */
+function handlePageHide(event: PageTransitionEvent): void {
+  if (event.persisted) return;
+  destroyPdfEngine(engine);
+  engine = null;
+  enginePromise = null;
 }
 
 function element(id: string): HTMLElement {

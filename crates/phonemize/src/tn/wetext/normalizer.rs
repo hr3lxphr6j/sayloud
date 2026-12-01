@@ -12,6 +12,7 @@
 //! - `full_to_half` runs in `preprocess` rather than `postprocess`, which is
 //!   the bug the evaluation found: see [`Normalizer::preprocess`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::unicode::{CJK_UNIFIED, HIRAGANA_KATAKANA};
@@ -22,6 +23,24 @@ use super::error::{Result, WeTextError};
 use super::fst_names::*;
 use super::text_normalizer::FstTextNormalizer;
 use super::token_parser::TokenParser;
+
+/// What one call to the normalizer did.
+///
+/// The text is half of it. The other half is the question a caller cannot answer
+/// from the text alone: whether the tagger and verbalizer were entered at all.
+/// A sentence the engine declined comes back unchanged, and so does a sentence the
+/// engine read and found nothing in — and those are different facts for a caller
+/// deciding whether to report a missing reading (`tn::NoReader`,
+/// `pipeline::report_unread`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Normalized {
+    /// The normalized text.
+    pub text: String,
+    /// Whether `should_normalize` sent the text through the tagger,
+    /// the reorder and the verbalizer. `false` means the engine looked and
+    /// declined, and there is no path it failed to find.
+    pub engine_ran: bool,
+}
 
 /// WeText Normalizer
 ///
@@ -83,13 +102,33 @@ impl Normalizer {
     /// `&self`, not `&mut self` as upstream has it: there is no cache to fill
     /// in, so there is nothing for a second call to change.
     pub fn normalize(&self, text: &str) -> Result<String> {
-        self.normalize_with_config(text, &self.config)
+        Ok(self.normalize_with_report(text)?.text)
     }
 
     /// Normalize text with a specific configuration.
     pub fn normalize_with_config(&self, text: &str, config: &NormalizerConfig) -> Result<String> {
-        let mut text = text.to_string();
+        Ok(self.run(text, config)?.text)
+    }
 
+    /// [`Self::normalize`], plus whether the tagger and verbalizer ran.
+    ///
+    /// This is the call the pipelines use: `tn::normalize` passes the flag on so
+    /// that "the engine had no path for this text" can be told apart from "the
+    /// engine was never asked".
+    pub fn normalize_with_report(&self, text: &str) -> Result<Normalized> {
+        self.run(text, &self.config)
+    }
+
+    /// The whole pipeline, over borrowed text until a step has to own it.
+    ///
+    /// **Nothing is copied before the first step that changes it.** This used to
+    /// open with `text.to_string()` and a second copy for the trim, so every
+    /// sentence paid two full-string allocations whether or not any of the eight
+    /// steps did anything. `Cow` keeps the input borrowed through the contraction
+    /// guard, the trim and `should_normalize` — which is the whole of a sentence
+    /// the engine declines — and the final `into_owned` is the one copy that is
+    /// unavoidable through this `String`-returning API.
+    fn run(&self, text: &str, config: &NormalizerConfig) -> Result<Normalized> {
         // 1. Fix English contractions
         //
         // The guard asks `contractions::has_apostrophe` rather than testing for
@@ -99,44 +138,55 @@ impl Normalizer {
         // tables at load time and then never lets through, because a curly
         // apostrophe fails the guard. So the fix is the guard, not the tables:
         // `We’ll` is `we will`, and used to be read `We` `L` `L`.
-        if config.fix_contractions && has_apostrophe(&text) {
-            text = fix_contractions(&text);
-        }
+        let contracted = if config.fix_contractions && has_apostrophe(text) {
+            Cow::Owned(fix_contractions(text))
+        } else {
+            Cow::Borrowed(text)
+        };
 
         // 2. Preprocessing
-        text = self.preprocess(&text, config)?;
+        let preprocessed = self.preprocess(&contracted, config)?;
 
         // 3. Detect language
         let lang = if config.lang == Language::Auto {
-            Self::detect_language(&text)
+            Self::detect_language(&preprocessed)
         } else {
             config.lang
         };
 
         // 4. Check if normalization is needed
-        if self.should_normalize(&text, lang, config.operator, config.remove_erhua) {
-            // English ITN is not supported in Python wetext (raises NotImplementedError).
-            // Fallback to Chinese ITN as a workaround, matching Python behavior.
-            let lang = if lang == Language::En && config.operator == Operator::Itn {
-                Language::Zh
+        let mut engine_ran = false;
+        let normalized =
+            if self.should_normalize(&preprocessed, lang, config.operator, config.remove_erhua) {
+                engine_ran = true;
+
+                // English ITN is not supported in Python wetext (raises NotImplementedError).
+                // Fallback to Chinese ITN as a workaround, matching Python behavior.
+                let lang = if lang == Language::En && config.operator == Operator::Itn {
+                    Language::Zh
+                } else {
+                    lang
+                };
+
+                // 4.1 Tagger: tag entities
+                let tagged = self.tag(&preprocessed, lang, config)?;
+
+                // 4.2 Reorder: reorder token fields
+                let reordered = self.reorder(&tagged, lang, config.operator)?;
+
+                // 4.3 Verbalizer: convert to spoken form
+                Cow::Owned(self.verbalize(&reordered, lang, config)?)
             } else {
-                lang
+                preprocessed
             };
 
-            // 4.1 Tagger: tag entities
-            text = self.tag(&text, lang, config)?;
-
-            // 4.2 Reorder: reorder token fields
-            text = self.reorder(&text, lang, config.operator)?;
-
-            // 4.3 Verbalizer: convert to spoken form
-            text = self.verbalize(&text, lang, config)?;
-        }
-
         // 5. Postprocessing
-        text = self.postprocess(&text, config)?;
+        let postprocessed = self.postprocess(&normalized, config)?;
 
-        Ok(text)
+        Ok(Normalized {
+            text: postprocessed.into_owned(),
+            engine_ran,
+        })
     }
 
     /// One FST by the relative name the configuration asks for it under.
@@ -268,13 +318,16 @@ impl Normalizer {
         }
     }
 
-    /// Preprocessing step
-    fn preprocess(&self, text: &str, config: &NormalizerConfig) -> Result<String> {
-        let mut result = text.trim().to_string();
+    /// Preprocessing step.
+    ///
+    /// Borrowed when no switch is on: the trim is a slice, not a new string, and
+    /// the `Cow` carries that through the caller's later steps.
+    fn preprocess<'a>(&self, text: &'a str, config: &NormalizerConfig) -> Result<Cow<'a, str>> {
+        let mut result = Cow::Borrowed(text.trim());
 
         if config.traditional_to_simple {
             let fst = self.fst(TRADITIONAL_TO_SIMPLE)?;
-            result = fst.normalize(&result)?;
+            result = Cow::Owned(fst.normalize(&result)?);
         }
 
         // `full_to_half` has to run here and not in `postprocess`, which is where
@@ -286,32 +339,40 @@ impl Normalizer {
         // Japanese inputs: 6/11 normalized upstream, 10/11 with this move.
         if config.full_to_half {
             let fst = self.fst(FULL_TO_HALF)?;
-            result = fst.normalize(&result)?;
+            result = Cow::Owned(fst.normalize(&result)?);
         }
 
         Ok(result)
     }
 
-    /// Postprocessing step
-    fn postprocess(&self, text: &str, config: &NormalizerConfig) -> Result<String> {
-        let mut result = text.to_string();
+    /// Postprocessing step.
+    ///
+    /// Both halves borrow: the `trim` is a slice, and the FSTs only run when a
+    /// switch turns one on.
+    fn postprocess<'a>(&self, text: &'a str, config: &NormalizerConfig) -> Result<Cow<'a, str>> {
+        let mut result = Cow::Borrowed(text);
 
         if config.remove_interjections {
             let fst = self.fst(REMOVE_INTERJECTIONS)?;
-            result = fst.normalize(&result)?;
+            result = Cow::Owned(fst.normalize(&result)?);
         }
 
         if config.remove_puncts {
             let fst = self.fst(REMOVE_PUNCTS)?;
-            result = fst.normalize(&result)?;
+            result = Cow::Owned(fst.normalize(&result)?);
         }
 
         if config.tag_oov {
             let fst = self.fst(TAG_OOV)?;
-            result = fst.normalize(&result)?;
+            result = Cow::Owned(fst.normalize(&result)?);
         }
 
-        Ok(result.trim().to_string())
+        let trimmed = result.trim();
+        if trimmed.len() == result.len() {
+            Ok(result)
+        } else {
+            Ok(Cow::Owned(trimmed.to_string()))
+        }
     }
 
     /// Tag entities using tagger FST
@@ -413,5 +474,45 @@ mod tests {
             WeTextError::FstNotFound(name) => assert_eq!(name, "en/tn/tagger.fst"),
             other => panic!("expected FstNotFound, got {other:?}"),
         }
+    }
+
+    /// The steps a sentence does not need never run, and that includes the trim:
+    /// a normalizer with **no FSTs at all** normalizes text its language has
+    /// nothing to say about, and reports that the engine declined.
+    ///
+    /// This is the `Cow` path's contract — the borrowed half has to be a working
+    /// answer, not just an allocation the old code did not need — and the second
+    /// half is what proves the first: the same normalizer fails on the sentence
+    /// that *would* ask the tagger, so "no FST was touched" is a fact about the
+    /// text and not about the constructor.
+    #[test]
+    fn a_sentence_the_engine_declines_needs_no_fst_and_no_copy() {
+        let normalizer =
+            Normalizer::from_bytes(NormalizerConfig::new().with_lang(Language::Zh), [])
+                .expect("an empty normalizer is constructible");
+
+        let declined = normalizer
+            .normalize_with_report("  你好世界  ")
+            .expect("nothing here asks for an FST");
+        assert_eq!(declined.text, "你好世界", "the trim still runs");
+        assert!(
+            !declined.engine_ran,
+            "a Chinese sentence with no digit never reaches the tagger"
+        );
+
+        match normalizer.normalize("2024年") {
+            Err(WeTextError::FstNotFound(name)) => assert_eq!(name, "zh/tn/tagger.fst"),
+            other => panic!("a digit is what asks for the tagger, got {other:?}"),
+        }
+    }
+
+    /// The output is trimmed the way upstream's is, borrowed or owned.
+    #[test]
+    fn the_result_is_trimmed() {
+        let normalizer =
+            Normalizer::from_bytes(NormalizerConfig::new().with_lang(Language::Zh), [])
+                .expect("an empty normalizer is constructible");
+        assert_eq!(normalizer.normalize("\t你好世界\n").unwrap(), "你好世界");
+        assert_eq!(normalizer.normalize("你好世界").unwrap(), "你好世界");
     }
 }

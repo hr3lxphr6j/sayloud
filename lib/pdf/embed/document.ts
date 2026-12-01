@@ -68,25 +68,142 @@ export function pdfiumWasmUrl(): string {
 }
 
 /**
+ * How long the worker engine gets to answer before it is given up on.
+ *
+ * The worker loads 4.6 MB of wasm from the extension's own origin on the way
+ * up, which is tens of milliseconds warm and a few hundred cold; five seconds
+ * is a generous ceiling that still keeps a broken worker from leaving the
+ * viewer on "opening" forever.
+ */
+export const ENGINE_READY_TIMEOUT_MS = 5_000;
+
+/** The two engine constructors `createPdfEngine` picks between. */
+export interface PdfEngineFactories {
+  /** The engine that keeps PDFium off the page's main thread; synchronous. */
+  worker(wasmUrl: string): EmbedEngine;
+  /** The engine that parses on the page's own thread; asynchronous. */
+  direct(wasmUrl: string): Promise<EmbedEngine>;
+}
+
+/** The real constructors, injectable so the fallback is tested without wasm. */
+const ENGINE_FACTORIES: PdfEngineFactories = {
+  worker: (wasmUrl) => createWorkerEngine(wasmUrl, { fontFallback: null }),
+  direct: (wasmUrl) => createDirectEngine(wasmUrl, { fontFallback: null }),
+};
+
+/** What the probe opens: one byte no parser can accept as a document. */
+const PROBE_ID = 'sayloud-engine-probe';
+const PROBE_BYTES = new Uint8Array([0]).buffer;
+
+/**
  * Create the PDF engine.
  *
  * The worker engine keeps PDFium off the page's main thread, which is what
- * keeps a heavy page from stalling the reader's UI. It is created
- * synchronously; a worker that cannot start fails on its first task. The
- * direct engine is the fallback for exactly that case — it is verified to work
- * in this extension — at the cost of rendering on the main thread.
+ * keeps a heavy page from stalling the reader's UI. The direct engine is the
+ * fallback, at the cost of rendering on the main thread.
+ *
+ * The fallback cannot be a `try`/`catch` around the constructor. The worker
+ * engine is created synchronously and initialises its wasm in the background,
+ * and a failed initialisation is not reported at all: the executor waits for a
+ * `ready` message that never comes, so every task — including the first
+ * `openDocumentBuffer` — stays pending forever. The only way to learn whether
+ * the worker works is to ask it something and see whether an answer arrives, so
+ * the probe below opens one byte that no parser accepts: an engine that is up
+ * says so with a parse error, and one that is not says nothing at all.
+ *
+ * A worker that fails the probe is terminated, the reason is logged, and the
+ * direct engine is used from then on. There is no second attempt at the worker:
+ * a wasm that will not load will not load on a retry either, and a retry loop
+ * would delay every document by its timeout.
  *
  * `fontFallback: null` keeps PDFium from fetching fonts over the network: an
  * extension page has no business making that request, and pages without
  * embedded fonts render from the system's fonts anyway (tested for CJK).
  */
-export async function createPdfEngine(wasmUrl = pdfiumWasmUrl()): Promise<EmbedEngine> {
+export async function createPdfEngine(
+  wasmUrl = pdfiumWasmUrl(),
+  factories: PdfEngineFactories = ENGINE_FACTORIES
+): Promise<EmbedEngine> {
+  const worker = factories.worker(wasmUrl);
+  if (await answersProbe(worker)) return worker;
+
+  console.warn(
+    `[SayLoud] the pdf worker did not answer within ${ENGINE_READY_TIMEOUT_MS} ms, or reported that pdfium never started; reading on the main thread instead`
+  );
+  destroyPdfEngine(worker);
+  return factories.direct(wasmUrl);
+}
+
+/**
+ * Whether the engine answers at all, with a document it cannot possibly open.
+ *
+ * A rejection is as good an answer as a resolution: PDFium says the byte is not
+ * a document, which means the worker is up and talking. A document that does
+ * open anyway (a future parser that tolerates anything) is released before the
+ * answer, so the probe leaves nothing behind.
+ */
+async function answersProbe(engine: EmbedEngine): Promise<boolean> {
+  const opened = engine
+    .openDocumentBuffer({ id: PROBE_ID, content: PROBE_BYTES }, {})
+    .toPromise()
+    .then(
+      (document) => {
+        void engine
+          .closeDocument(document)
+          .toPromise()
+          .catch(() => undefined);
+        return true;
+      },
+      (error: unknown) => {
+        // A parse failure is PDFium answering; an initialisation failure is the
+        // executor saying the wasm never came up, which is the case this whole
+        // dance exists for.
+        if (errorCodeOf(error) === PdfErrorCode.Initialization) {
+          console.warn('[SayLoud] the pdf worker could not initialise pdfium', error);
+          return false;
+        }
+        return true;
+      }
+    );
+
+  return Promise.race([opened, afterTimeout(ENGINE_READY_TIMEOUT_MS).then(() => false)]);
+}
+
+/** A promise that settles once `ms` have passed, and carries no answer. */
+function afterTimeout(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * Terminate PDFium and release its heap.
+ *
+ * The engine owns a worker thread and, in the direct engine, a wasm heap of
+ * several hundred megabytes. Neither is reclaimed with the page's JavaScript
+ * objects: `destroy` is what terminates the thread and frees the module, and a
+ * page that goes away without calling it leaves the tab's memory at the size
+ * the last document left it. Safe on the null an engine-less page has, and safe
+ * to call twice — the second call finds no engine.
+ */
+export function destroyPdfEngine(engine: EmbedEngine | null): void {
+  if (!engine) return;
   try {
-    return createWorkerEngine(wasmUrl, { fontFallback: null });
+    // `destroy` is optional on the engine interface; an engine without one has
+    // no thread or heap of its own to release.
+    engine.destroy?.().wait(
+      () => undefined,
+      (error) => console.warn('[SayLoud] the pdf engine did not shut down cleanly', error)
+    );
   } catch (error) {
-    console.warn('[SayLoud] the pdf worker could not start; using the main thread', error);
-    return createDirectEngine(wasmUrl, { fontFallback: null });
+    console.warn('[SayLoud] the pdf engine did not shut down cleanly', error);
   }
+}
+
+/** The `PdfErrorCode` a rejected task carries, if it carries one. */
+function errorCodeOf(error: unknown): PdfErrorCode | null {
+  const reason = reasonOf(error);
+  return reason?.code ?? null;
 }
 
 /** The document manager's capability, or null before the plugin is ready. */
@@ -144,16 +261,47 @@ export async function retryPdfDocument(
   }
 }
 
-/** Close every open document; used before a new file replaces the old one. */
-export async function closePdfDocuments(registry: PluginRegistry | null): Promise<void> {
+/**
+ * How long the page waits for a document close before it opens the next one.
+ *
+ * Closing is an engine task like any other, and an engine that stopped
+ * answering would otherwise leave the viewer on "opening" forever — the close
+ * is awaited precisely so the next open does not race it. Three seconds is far
+ * more than freeing a document's memory takes; past it, the close is left to
+ * finish in the background and the page gets on with the document the reader
+ * just asked for.
+ */
+export const CLOSE_DOCUMENT_TIMEOUT_MS = 3_000;
+
+/**
+ * Close one document, by the id the page held on to.
+ *
+ * Deliberately narrower than "close everything open": the caller is the page,
+ * and a page that closes by id can only ever close a document it opened. A
+ * close-all helper reads as safer and is the opposite — every in-flight open
+ * from an older run is in that list, and closing one of those leaves the plugin
+ * with a document nobody will ever render.
+ */
+export async function closePdfDocument(
+  registry: PluginRegistry | null,
+  documentId: string | null
+): Promise<void> {
+  if (!documentId) return;
   const capability = documentManager(registry);
   if (!capability) return;
-  for (const state of capability.getOpenDocuments()) {
-    try {
-      await capability.closeDocument(state.id).toPromise();
-    } catch (error) {
-      console.warn('[SayLoud] could not close a previous pdf', error);
+  try {
+    const closing = capability.closeDocument(documentId).toPromise();
+    const timedOut = await Promise.race([
+      closing.then(() => false),
+      afterTimeout(CLOSE_DOCUMENT_TIMEOUT_MS).then(() => true),
+    ]);
+    if (timedOut) {
+      console.warn(
+        `[SayLoud] the previous pdf did not close within ${CLOSE_DOCUMENT_TIMEOUT_MS} ms; carrying on`
+      );
     }
+  } catch (error) {
+    console.warn('[SayLoud] could not close a previous pdf', error);
   }
 }
 

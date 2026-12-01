@@ -261,8 +261,15 @@ export interface ChromeState {
   notice: Notice;
   /** Current zoom factor, from EmbedPDF's zoom plugin. */
   zoom: number;
-  /** Non-null while a password is being asked for; `wrong` after a rejection. */
-  password: { wrong: boolean } | null;
+  /**
+   * Non-null while a password is being asked for.
+   *
+   * `wrong` says the last answer was rejected; `attempt` counts the prompts
+   * already shown for this document, and is what the card is keyed on. A second
+   * rejection cannot be told from the first by `wrong` alone, and a card that is
+   * not remounted keeps the password the reader just typed in its field.
+   */
+  password: { wrong: boolean; attempt: number } | null;
   /** Whether a document is open, which is what the zoom control needs to know. */
   open: boolean;
   /** Current page (1-based) and the page count, from the scroll plugin. */
@@ -530,8 +537,9 @@ function ChromeBody({
 
       {state.password && (
         <PasswordCard
-          // A rejection remounts the form, which clears the previous attempt.
-          key={state.password.wrong ? 'wrong' : 'first'}
+          // One key per prompt, so every rejection remounts the form and clears
+          // the attempt before it — see `ChromeState.password`.
+          key={`password-${state.password.attempt}`}
           wrong={state.password.wrong}
           onAnswer={onPassword}
         />

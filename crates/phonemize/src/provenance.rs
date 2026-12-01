@@ -15,7 +15,65 @@
 //! with them is JavaScript: `sentence.slice(charStart, charEnd)` is the
 //! highlight, and JavaScript counts UTF-16 units.
 
-use std::iter::once;
+/// What one input character becomes under [`SpannedText::map_chars`].
+///
+/// The heap-free form of the `Vec<char>` a per-character rewrite used to build:
+/// "nothing" (a dropped character), "itself", or a short static string (`, ` for
+/// a punctuation mark). It implements [`IntoIterator`], so a rewrite whose output
+/// is not one of these can still return a `Vec` — [`crate::pipeline`]'s digit
+/// spelling does, because it formats a number — but the maps that run on every
+/// sentence build no collection per character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Emitted {
+    /// The character disappears.
+    Nothing,
+    /// The character is kept unchanged.
+    One(char),
+    /// The character becomes a short static string.
+    Str(&'static str),
+}
+
+impl IntoIterator for Emitted {
+    type Item = char;
+    type IntoIter = EmittedChars;
+
+    fn into_iter(self) -> EmittedChars {
+        match self {
+            Emitted::Nothing => EmittedChars::Empty,
+            Emitted::One(ch) => EmittedChars::One(Some(ch)),
+            Emitted::Str(text) => EmittedChars::Str(text.chars()),
+        }
+    }
+}
+
+/// The iterator [`Emitted`] becomes, over the stack rather than the heap.
+#[derive(Debug, Clone)]
+pub enum EmittedChars {
+    Empty,
+    One(Option<char>),
+    Str(std::str::Chars<'static>),
+}
+
+impl Iterator for EmittedChars {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        match self {
+            EmittedChars::Empty => None,
+            EmittedChars::One(ch) => ch.take(),
+            EmittedChars::Str(chars) => chars.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            EmittedChars::Empty => (0, Some(0)),
+            EmittedChars::One(Some(_)) => (1, Some(1)),
+            EmittedChars::One(None) => (0, Some(0)),
+            EmittedChars::Str(chars) => chars.size_hint(),
+        }
+    }
+}
 
 /// Text plus, for each of its characters, the UTF-16 range of the original
 /// input that character came from — or `None` for a character that cannot be
@@ -211,7 +269,10 @@ impl SpannedText {
     /// the rewrite produced is `None`: a span the pipeline cannot vouch for is
     /// no span.
     pub fn char_range(&self, from: usize, to: usize) -> Option<(u32, u32)> {
-        let chars = self.text.chars().count();
+        // One origin cell per character, and `origin` is what the slice below
+        // reads — so its length is the character count this check wants, without
+        // walking the string to count them.
+        let chars = self.origin.len();
         debug_assert!(from <= to && to <= chars, "char_range out of bounds");
         if from >= to {
             return None;
@@ -232,11 +293,19 @@ impl SpannedText {
     /// spanned rewrites are written against. A rewrite with *context* (the
     /// canonical fold looks at the neighbours) does not fit and carries its own
     /// loop.
+    ///
+    /// [`Emitted`] is the stack form of the usual answers: a character kept, a
+    /// character dropped, a character replaced by a short static string. A
+    /// rewrite whose output is data rather than a constant can still return an
+    /// owning iterator, which costs the allocation it always did.
     pub fn map_chars<I: IntoIterator<Item = char>>(&mut self, replace: impl Fn(char) -> I) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut text = String::with_capacity(self.text.len());
+        // `mem::take` rather than a `Vec<char>` of the whole text: the output is
+        // built in place, so this loop allocates the two containers and nothing
+        // per character.
+        let previous = std::mem::take(&mut self.text);
+        let mut text = String::with_capacity(previous.len());
         let mut origin = Vec::with_capacity(self.origin.len());
-        for (ch, source) in chars.into_iter().zip(self.origin.drain(..)) {
+        for (ch, source) in previous.chars().zip(self.origin.drain(..)) {
             for emitted in replace(ch) {
                 text.push(emitted);
                 origin.push(source);
@@ -263,27 +332,43 @@ impl SpannedText {
 
     /// Remove leading and trailing whitespace ([`char::is_whitespace`], the set
     /// [`crate::text::normalize_punctuation`]'s `trim` uses).
+    ///
+    /// Both ends are found on the string itself rather than on a `Vec<char>` of
+    /// it: this runs after every punctuation map, and the text it trims is the
+    /// whole sentence.
     pub fn trim(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let Some(first) = chars.iter().position(|ch| !ch.is_whitespace()) else {
+        let Some((start, _)) = self.text.char_indices().find(|(_, ch)| !ch.is_whitespace()) else {
             self.text.clear();
             self.origin.clear();
             return;
         };
-        let last = chars
-            .iter()
-            .rposition(|ch| !ch.is_whitespace())
-            .unwrap_or(first);
-        self.text = chars[first..=last].iter().collect();
-        self.origin = self.origin[first..=last].to_vec();
+        let end = self
+            .text
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| !ch.is_whitespace())
+            .map(|(index, ch)| index + ch.len_utf8())
+            .unwrap_or(start);
+        if start == 0 && end == self.text.len() {
+            return;
+        }
+        // The origins are sliced by character index, not byte index: `start` and
+        // `end` are byte offsets into the string.
+        let first = self.text[..start].chars().count();
+        let last = first + self.text[start..end].chars().count();
+        self.origin.copy_within(first..last, 0);
+        self.origin.truncate(last - first);
+        self.text.truncate(end);
+        self.text.drain(..start);
     }
 }
 
-/// Replace one character with the characters of `with`, keeping it when `None`.
-pub fn map_char_or_keep(ch: char, with: Option<&'static str>) -> Vec<char> {
+/// [`Emitted::Str`] when the map has a replacement, [`Emitted::One`] when it does
+/// not: the shape every one-table character map shares.
+pub fn replace_or_keep(ch: char, with: Option<&'static str>) -> Emitted {
     match with {
-        Some(with) => with.chars().collect(),
-        None => once(ch).collect(),
+        Some(with) => Emitted::Str(with),
+        None => Emitted::One(ch),
     }
 }
 
@@ -310,9 +395,9 @@ mod tests {
         // Both output characters claim the first input character.
         spanned.map_chars(|ch| {
             if ch == 'a' {
-                "xx".chars().collect::<Vec<char>>()
+                Emitted::Str("xx")
             } else {
-                once(ch).collect::<Vec<char>>()
+                Emitted::One(ch)
             }
         });
         // "xx" (origin 0..1 twice), then 'b' (origin 1..2).

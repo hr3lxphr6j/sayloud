@@ -866,6 +866,13 @@ fn merge_erhua(
         tones[last] = 2;
     }
 
+    // Only a 儿 that reads `er` can erhua, and this is checked before the word's
+    // text is built: this pass visits every word, and almost none of them end in
+    // 儿 — so almost all of them used to allocate a `String` to find that out.
+    if characters[last] != '儿' || readings[last].toneless() != "er" {
+        return (None, None);
+    }
+
     // The word's text is built here rather than handed in from the tone pass:
     // erhua is decided by a second walk over the spans, after every word's tones
     // are final, and it is the only rule in that walk that needs the text.
@@ -880,9 +887,6 @@ fn merge_erhua(
     let Some(coda) = last.checked_sub(1).filter(|_| span.length > 1) else {
         return (None, None);
     };
-    if characters[last] != '儿' || readings[last].toneless() != "er" {
-        return (None, None);
-    }
     if !matches!(tones[last], 2 | NEUTRAL) {
         return (None, None);
     }

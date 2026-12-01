@@ -48,6 +48,7 @@ import { useZoom, ZoomMode, ZoomPluginPackage } from '@embedpdf/plugin-zoom/prea
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { buildEmbedBlocks, type EmbedBlock } from '~/lib/pdf/embed/blocks';
 import { type EmbedEngine, pageTextRects } from '~/lib/pdf/embed/document';
+import { useSidebarResize } from './sidebar-resize';
 
 /** What the page's chrome needs from the embedding tree. */
 export interface ViewerApi {
@@ -341,7 +342,10 @@ export interface SidebarLabels {
 /** The thumbnail/outline rail to the left of the pages. */
 function PdfSidebar({ documentId, labels }: { documentId: string; labels: SidebarLabels }) {
   const [tab, setTab] = useState<'pages' | 'contents'>('pages');
-  const [sidebarWidth, setSidebarWidth] = useState(180);
+  // The drag lives in its own hook: the listeners and the body styles it owns
+  // are cleaned up on unmount, which matters because hiding the sidebar with
+  // the toolbar's toggle unmounts this component. See `sidebar-resize.ts`.
+  const resize = useSidebarResize();
   const scroll = useScroll(documentId);
   const currentPage = scroll.state.currentPage;
 
@@ -349,31 +353,20 @@ function PdfSidebar({ documentId, labels }: { documentId: string; labels: Sideba
     scroll.provides?.scrollToPage({ pageNumber, behavior: 'smooth' });
   };
 
-  const startResize = (e: MouseEvent): void => {
-    const startX = e.clientX;
-    const startW = sidebarWidth;
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-    const onMove = (ev: MouseEvent): void => {
-      setSidebarWidth(Math.max(140, Math.min(360, startW + ev.clientX - startX)));
-    };
-    const onUp = (): void => {
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-    e.preventDefault();
-  };
-
   return (
     <aside
       class="pdf-sidebar"
-      style={{ width: `${sidebarWidth}px`, flex: `0 0 ${sidebarWidth}px` }}
+      style={{ width: `${resize.width}px`, flex: `0 0 ${resize.width}px` }}
     >
-      <hr class="pdf-sidebar-resizer" aria-orientation="vertical" onMouseDown={startResize} />
+      <hr
+        class="pdf-sidebar-resizer"
+        aria-orientation="vertical"
+        onPointerDown={resize.onPointerDown}
+        onPointerMove={resize.onPointerMove}
+        onPointerUp={resize.onPointerUp}
+        onPointerCancel={resize.onPointerUp}
+        onLostPointerCapture={resize.onPointerUp}
+      />
       <div class="pdf-sidebar-tabs" role="tablist">
         <button
           type="button"

@@ -27,6 +27,7 @@
  * "it downloaded 163 MB and then re-downloads them", which no unit test on
  * either side alone would catch.
  */
+import { isAbortError } from '../providers/errors';
 import { isOurs, type ModelSource, resolveUrl } from './urls';
 
 /** The fetch this patch wraps. `typeof fetch` so it drops in for the global. */
@@ -84,6 +85,10 @@ export function createFetchPatch(options: FetchPatchOptions): FetchLike {
     try {
       return await original(rewrite(input, real), init);
     } catch (error) {
+      // A cancelled request is the caller's decision, not a mirror that failed:
+      // retrying it would re-send work whose reason is gone — and in the worker
+      // it would keep the device busy with audio nobody will play.
+      if (isAbortError(error)) throw error;
       // A blocked mirror fails at the connection, not with a status code, which
       // is exactly the case `auto` exists for. A response that came back with
       // an error status is *not* retried: a 404 means the file is not there, and
@@ -108,7 +113,23 @@ function rewrite(input: RequestInfo | URL, real: string): RequestInfo | URL {
 }
 
 /**
- * Replace the global fetch.
+ * The fetch a patch was built over, carried on the patch itself.
+ *
+ * `installFetchPatch` is called on every `init` message, and that message is
+ * repeated when a handshake failed, so installing has to be idempotent: a
+ * second patch over the first would resolve the source once per layer and, when
+ * the mirror is blocked, retry the request once per layer as well. Keeping the
+ * original on the patch rather than in module state also means it tracks
+ * whatever fetch was current at the time — including one another library
+ * replaced.
+ */
+const ORIGINAL_FETCH = Symbol('sayloud.fetch-patch.original');
+
+/** A fetch this module patched, and the fetch it patched. */
+type PatchedFetch = FetchLike & { readonly [ORIGINAL_FETCH]?: FetchLike };
+
+/**
+ * Replace the global fetch, one patch deep however often it is called.
  *
  * Called at the top of the worker, before the model is first fetched. Voices
  * are loaded lazily by `generate()` rather than at module load, so there is no
@@ -116,5 +137,11 @@ function rewrite(input: RequestInfo | URL, real: string): RequestInfo | URL {
  * thing the worker does.
  */
 export function installFetchPatch(options: FetchPatchOptions): void {
-  globalThis.fetch = createFetchPatch(options);
+  const current = globalThis.fetch as PatchedFetch;
+  // An explicit `fetch` wins over the chain: a caller that names one is saying
+  // what the patch should wrap, which is how the tests avoid the global.
+  const original = options.fetch ?? current[ORIGINAL_FETCH] ?? current;
+  const patched = createFetchPatch({ ...options, fetch: original }) as PatchedFetch;
+  Object.defineProperty(patched, ORIGINAL_FETCH, { value: original });
+  globalThis.fetch = patched;
 }

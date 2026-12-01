@@ -422,6 +422,9 @@
         z-index: 10;
         background: transparent;
         transition: background 0.15s;
+        /* The drag is a pointer gesture, so the browser must not claim it for
+           scrolling: without this a touch drag scrolls the thumbnails. */
+        touch-action: none;
       }
 
       .pdf-sidebar-resizer:hover {

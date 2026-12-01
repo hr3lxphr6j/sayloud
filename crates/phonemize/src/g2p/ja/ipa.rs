@@ -12,6 +12,7 @@
 //! file itself is gone, so it is cited as the provenance of the behaviour rather
 //! than as something to read.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -64,31 +65,53 @@ pub fn fix_numeral_sound_changes(katakana: &str) -> String {
 /// is what turns that from a silent passthrough into a
 /// checkable property.
 pub fn kana_to_ipa(kana: &str) -> String {
-    let katakana: Vec<char> = to_raw_katakana(kana).chars().collect();
+    let katakana = raw_katakana(kana);
     let mut out = String::with_capacity(katakana.len());
+    // A `Peekable` rather than a `Vec<char>` of the whole reading: the loop only
+    // ever looks one character ahead, and the input is already contiguous — so
+    // the extra 4 bytes per character bought nothing.
+    let mut characters = katakana.chars().peekable();
 
-    let mut index = 0;
-    while index < katakana.len() {
+    while let Some(first) = characters.next() {
         // Two characters first: every palatalized and foreign mora is a pair,
         // and the pair's own entry is the one that is correct.
-        if index + 1 < katakana.len() {
-            if let Some(ipa) = lookup(katakana[index], Some(katakana[index + 1])) {
+        if let Some(&second) = characters.peek() {
+            if let Some(ipa) = lookup(first, Some(second)) {
                 out.push_str(ipa);
-                index += 2;
+                characters.next();
                 continue;
             }
         }
 
-        match lookup(katakana[index], None) {
+        match lookup(first, None) {
             Some(ipa) => out.push_str(ipa),
             // Unknown character: keep it. The JavaScript keeps it too, and the
             // vocabulary gate is where an unexpected character becomes visible.
-            None => out.push(katakana[index]),
+            None => out.push(first),
         }
-        index += 1;
     }
 
     out
+}
+
+/// The input as katakana, borrowing it when it already is.
+///
+/// `to_raw_katakana` shifts hiragana and otherwise copies the string, and the
+/// readings this function is handed come from the dictionary as katakana — so
+/// the common case is the one that used to copy for nothing. The range is
+/// `to_raw_katakana`'s own (`> U+3040 && < U+3097`), which is **not**
+/// [`crate::kana::is_hiragana`]'s at either end; see that function's module
+/// comment. The predicate has to be the shift's range, or a character could be
+/// borrowed and then shifted, or shifted and then not.
+fn raw_katakana(kana: &str) -> Cow<'_, str> {
+    if kana
+        .chars()
+        .any(|character| character > '\u{3040}' && character < '\u{3097}')
+    {
+        Cow::Owned(to_raw_katakana(kana))
+    } else {
+        Cow::Borrowed(kana)
+    }
 }
 
 /// The table, keyed by the one or two characters it is looked up with.

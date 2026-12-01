@@ -54,23 +54,41 @@ export default defineContentScript({
               // click's transient activation, which an `await` here would spend.
               void browser.runtime.sendMessage({ type: OPEN_SETTINGS });
             }}
-            // `remove()` runs `onRemove`, which disposes the controller: stop
-            // playback, close the caption window, drop the port and listeners.
             onClose={() => ui.remove()}
           />,
           container
         );
 
-        // Ensure cleanup on page navigation: `pagehide` fires before the page
-        // unloads, giving us a chance to stop playback and disconnect cleanly.
-        const handlePageHide = () => {
+        /**
+         * Take the reader off the page, whichever way it was closed.
+         *
+         * Returned from `onMount` so the `onRemove` callback WXT keeps for
+         * `ui.remove()` gets the same teardown that `pagehide` runs — the close
+         * button, the extension being reloaded and the page navigating away all
+         * end here.
+         */
+        const teardown = () => {
+          // `{ once: true }` only removes the listener when it fires, so a
+          // reader closed by its own button would otherwise keep a handler on
+          // the page for as long as the page lives.
+          window.removeEventListener('pagehide', teardown);
+          // `ui.remove()` takes the shadow host out of the page, not the tree
+          // inside it: unmounting is what runs the panel's effect cleanups and
+          // drops the settings subscription, the caption window's timers and
+          // the whole extracted document.
+          render(null, container);
+          // Last: the controller owns the port, the page listeners and the
+          // highlight, and stops playback on the way out.
           controller.dispose();
         };
-        window.addEventListener('pagehide', handlePageHide, { once: true });
 
-        return controller;
+        // Ensure cleanup on page navigation: `pagehide` fires before the page
+        // unloads, giving us a chance to stop playback and disconnect cleanly.
+        window.addEventListener('pagehide', teardown, { once: true });
+
+        return teardown;
       },
-      onRemove: (controller) => controller?.dispose(),
+      onRemove: (teardown) => teardown?.(),
     });
 
     ui.mount();

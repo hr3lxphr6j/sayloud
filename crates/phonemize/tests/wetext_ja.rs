@@ -299,9 +299,9 @@ fn the_english_thousand_fix_does_not_reach_japanese() {
         let engine = read(&tn, input);
         saw_the_trigger |= engine.contains("thousand");
         let stepped = phonemize::tn::normalize(input, phonemize::tn::Lang::Ja, Some(&tn))
-            .expect("ja has a hand-written reader");
+            .expect("the engine reads it");
         assert_eq!(
-            stepped.as_ref(),
+            stepped.text.as_ref(),
             engine.as_str(),
             "{input:?} keeps the engine's answer, unrevised"
         );

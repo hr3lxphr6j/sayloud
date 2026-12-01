@@ -415,7 +415,7 @@ fn the_step_the_gate_bypasses_is_a_no_op_on_every_skipped_entry() {
         let without_an_engine = tn::normalize(&text, tn::Lang::En, None)
             .expect("a skipped entry has nothing for the engine, so there is nothing to fail on");
         assert_eq!(
-            without_an_engine.as_ref(),
+            without_an_engine.text.as_ref(),
             text.as_str(),
             "the gate skipped {text:?} ({why}) but the engine-less step rewrote it"
         );

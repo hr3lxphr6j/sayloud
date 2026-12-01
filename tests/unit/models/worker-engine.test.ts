@@ -526,6 +526,28 @@ describe('WorkerLocalEngine.synthesize', () => {
     });
   });
 
+  it('stops waiting for a step that is still running when the caller aborts', async () => {
+    const workers = await loaded();
+    // Nothing answers `prepare`, which is the dictionary decompression — one of
+    // the four round trips that used to run to completion before the signal was
+    // listened to at all. A seek has to be heard here, not after it.
+    serveAll(workers, { phonemizer: { prepare: () => undefined } });
+
+    const controller = new AbortController();
+    const synthesis = workers.engine.synthesize('hello', 'af_heart', 'en-US', controller.signal);
+    await tick();
+    controller.abort();
+
+    const outcome = await Promise.race([
+      synthesis.then(
+        () => 'resolved',
+        (error: Error) => error.name
+      ),
+      new Promise<string>((resolve) => setTimeout(() => resolve('still waiting'), 100)),
+    ]);
+    expect(outcome).toBe('AbortError');
+  });
+
   it('abandons the synthesis in the worker when the caller aborts', async () => {
     const workers = await loaded();
     serveAll(workers, { kokoro: { synthesize: () => undefined } });

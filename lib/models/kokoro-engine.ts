@@ -70,7 +70,16 @@ export class KokoroEngine {
     // Reuse the session when nothing about it changed. A seek, a new sentence
     // and a voice change all call this, and rebuilding a 325 MB session for
     // each would be the slowest thing in the extension.
-    if (this.tts && this.tier?.id === tier.id && this.device === device) {
+    //
+    // The model is part of "nothing": tier ids are family-scoped (`fp32` is
+    // every Kokoro model's), so a tier-only check would hand a request for one
+    // model the session built for another.
+    if (
+      this.tts &&
+      this.model?.id === model.id &&
+      this.tier?.id === tier.id &&
+      this.device === device
+    ) {
       return { device: this.device, sessionInitMs: 0 };
     }
 
@@ -173,6 +182,11 @@ export class KokoroEngine {
   }
 
   dispose(): void {
+    // Counted as a load that came after any in-flight one: a session that is
+    // still building has no owner once this returns, and without this it would
+    // install itself into an engine nothing is going to speak through again —
+    // holding its weights for the life of the document.
+    this.loads += 1;
     for (const inFlight of this.inFlight.values()) inFlight.controller.abort();
     this.inFlight.clear();
     this.disposeSession();
@@ -252,26 +266,40 @@ export class KokoroEngine {
 
     const model = this.model;
     if (!model) throw new Error('the model is not loaded');
-    if (this.deps.loadVoice) {
-      const injected = this.deps.loadVoice(model, voiceId);
-      this.voices.set(voiceId, injected);
-      return injected;
-    }
-    const loading = (async () => {
-      // `voiceKey` resolves the model's own `voiceFile` template — passing it a
-      // path instead of the id doubles every segment (`voices/x.bin.bin`), which
-      // is exactly the 404 this once was.
-      const key = voiceKey(model, voiceId);
-      const bucket = await caches.open(KOKORO_VOICES_CACHE);
-      return readStyleVector(
-        voiceId,
-        key,
-        async () => (await bucket.match(key)) ?? undefined,
-        () => fetch(key)
-      );
-    })();
-    this.voices.set(voiceId, loading);
+    const loading = this.deps.loadVoice
+      ? this.deps.loadVoice(model, voiceId)
+      : (async () => {
+          // `voiceKey` resolves the model's own `voiceFile` template — passing it a
+          // path instead of the id doubles every segment (`voices/x.bin.bin`), which
+          // is exactly the 404 this once was.
+          const key = voiceKey(model, voiceId);
+          const bucket = await caches.open(KOKORO_VOICES_CACHE);
+          return readStyleVector(
+            voiceId,
+            key,
+            async () => (await bucket.match(key)) ?? undefined,
+            () => fetch(key)
+          );
+        })();
+    this.remember(voiceId, loading);
     return loading;
+  }
+
+  /**
+   * Keep `loading` as the voice's style vector, until it fails.
+   *
+   * A rejection is dropped rather than remembered: a voice file fails for
+   * reasons that go away — a cache bucket that had not been written yet, a
+   * mirror that answered 502 — and a cached rejection would make every later
+   * sentence fail the same way for the life of the document.
+   */
+  private remember(voiceId: string, loading: Promise<Float32Array>): void {
+    this.voices.set(voiceId, loading);
+    loading.catch(() => {
+      // Only when it is still the one on record: a retry may already have
+      // replaced it, and that one has to be left alone.
+      if (this.voices.get(voiceId) === loading) this.voices.delete(voiceId);
+    });
   }
 
   private disposeSession(): void {

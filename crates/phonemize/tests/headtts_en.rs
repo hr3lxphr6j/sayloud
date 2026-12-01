@@ -77,7 +77,7 @@ fn the_rule_table_is_upstreams() {
         // And it is in the group upstream put it in, which is what decides which
         // rules are tried before it.
         assert!(
-            rules::group(letter).is_some_and(|group| group.contains(rule)),
+            rules::group(letter).is_some_and(|(_, group)| group.contains(rule)),
             "rule {index} is not reachable from {letter}"
         );
     }
@@ -146,7 +146,7 @@ fn the_fixture_reaches_all_but_the_four_rules_that_cannot_fire() {
 
     let all: Vec<(char, usize)> = ('A'..='Z')
         .flat_map(|letter| {
-            let group = rules::group(letter).expect("every letter has a group");
+            let (_, group) = rules::group(letter).expect("every letter has a group");
             (0..group.len()).map(move |offset| (letter, offset))
         })
         .collect();

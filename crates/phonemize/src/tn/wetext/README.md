@@ -52,6 +52,8 @@ All decompression and parsing happens during `prepare`, once per worker. Each se
 
 - **`should_normalize` uses `char::is_numeric`**, not `is_ascii_digit` (modification 7 in `NOTICE`), matching Python's `\d` (Unicode `Nd`). Agreement with `pip install wetext==0.1.8` is 47/48 on Chinese probes and 29/29 on Japanese ones. With `full_to_half` on, full-width digits are folded before this test, so it now covers the `Nd` characters no fold touches; `tests/wetext_zh.rs` pins that.
 
+- **A token that will not parse is an error** (modification 12 in `NOTICE`). `TokenParser::reorder` used to return its input unchanged, which handed a string still carrying `date { year: "2024" }` to the verbalizer; it now propagates `TokenParseError`. A repeated key is also one field now, rather than one field per occurrence in the two token shapes that read the parsed order.
+
 - **`fix_contractions` runs for both apostrophes** (modification 8 in `NOTICE`). Upstream's guard is `"'" in text`, so a sentence with only `’` never reaches the tables and their `’` keys are unreachable. The guard here is `contractions::has_apostrophe`, which accepts `'` and `’`. The tables are also scanned in a fixed order, so overlapping keys always resolve the same way (`We'll go` → `we will go`).
 
 - **Contraction matching uses one `AhoCorasick` automaton** (modification 9 in `NOTICE`), the same kind of engine as the Python reference's `TextSearch`. It builds in 0.73 ms / 89 KB, during `prepare`. See `contractions.rs` for the matching rule (leftmost, then longest, among accepted matches) and where it deliberately differs from upstream.
@@ -85,6 +87,8 @@ Readings through the whole engine:
 | `Between 100 and 200 people.` | `one hundred and two hundred people` |
 
 `Call 555-1234.` reads as a range (`… to …`, cost −0.000100), which is cheaper than the telephone reading (`… minus …`, 0.000000). These readings are pinned in `crates/phonemize/tests/wetext_en.rs`.
+
+**A path that cannot be extracted is an error, not a fallback** (modification 11 in `NOTICE`). "No successful path" is `Ok(None)` and returns the input text, the way an empty composition does; an unreadable state, an arc outside the state array or a negative cycle is `FstOperationError`, which `crate::tn::normalize` reports as `NoReader::Failed` for text that would otherwise lose a character. The old `Option` return made the two indistinguishable and let a broken FST look like a grammar with nothing to say.
 
 ### Known incorrect reading
 

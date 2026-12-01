@@ -263,8 +263,16 @@ fn spelled_out(run: &str) -> String {
 /// This is what makes the dictionary read them one at a time, and it is the shape
 /// `phonemizeSpelled` builds on the JavaScript side.
 fn space_letters(run: &str) -> String {
-    let letters: Vec<String> = run.chars().map(|ch| ch.to_string()).collect();
-    letters.join(" ")
+    // One string and no per-letter `String`/join temporaries: this runs for every
+    // all-capitals run, and the old shape allocated once per letter.
+    let mut letters = String::with_capacity(run.len() * 2);
+    for (index, character) in run.chars().enumerate() {
+        if index > 0 {
+            letters.push(' ');
+        }
+        letters.push(character);
+    }
+    letters
 }
 
 #[cfg(test)]

@@ -8,6 +8,12 @@
  * bytes are worth nothing after the viewer has them, and `storage` would keep a
  * copy of every PDF on disk.
  *
+ * What is staged is the base64 text the tab sent, not the decoded document.
+ * `runtime.sendMessage` is JSON-only, so base64 is the form the bytes cross
+ * every boundary in; decoding them here only to re-encode the same bytes for
+ * the viewer would pay for two copies of a 100 MB document in the worker. The
+ * viewer decodes the text it receives, once, exactly as it did before.
+ *
  * The path comes from `dnr.ts`: the rule's redirect target and this check have
  * to agree, and a viewer renamed in one place but not the other would make the
  * extension treat its own page as a readable document.
@@ -19,15 +25,40 @@ import { PDF_VIEWER_PATH } from './dnr';
 /** How long staged bytes wait for the viewer before they are dropped. */
 export const PDF_BYTES_TTL_MS = 60_000;
 
+/**
+ * The most document the worker holds staged at once, in bytes.
+ *
+ * Nothing else bounds these bytes: the toolbar click reads whatever the tab
+ * serves, and the viewer's own 100 MB gate applies to the redirect path, which
+ * never comes through here. What bounds a *single* document is the transport —
+ * `runtime.sendMessage` refuses a message over 64 MiB and base64 is a third
+ * larger than the document — so this budget is about the sum: a handful of
+ * paid-for documents staged by repeated clicks, sitting in an MV3 worker's
+ * heap until their viewers claim them or the minute-long TTL runs out.
+ *
+ * 128 MB is two documents at the largest size the message ceiling lets
+ * through, and a hard bound on however many smaller ones a run of clicks
+ * leaves behind. Counted in the document's own bytes, which is what the base64
+ * text decodes to; the text itself is about a third larger than the number
+ * here.
+ */
+export const MAX_STAGED_BYTES = 128 * 1024 * 1024;
+
 /** Chrome's PDF viewer, which reports itself instead of the document it shows. */
 const BUILT_IN_VIEWER = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/';
 
 interface Staged {
-  bytes: ArrayBuffer;
+  /** The document as base64, exactly the text the tab handed over. */
+  encoded: string;
+  /** What that text decodes to, for the budget below. */
+  bytes: number;
   expires: ReturnType<typeof setTimeout>;
 }
 
+/** Insertion order is the eviction order, which is why this is a `Map`. */
 const staged = new Map<string, Staged>();
+/** The sum of `staged`'s entries' `bytes`, kept in step with the map. */
+let stagedBytes = 0;
 
 /**
  * Whether the tab's URL says it is a PDF.
@@ -72,26 +103,71 @@ export function isOwnViewerUrl(
   return suffix === '' || suffix.startsWith('#') || suffix.startsWith('?');
 }
 
-/** Stage bytes for the viewer and return the id that claims them. */
-export function stagePdfBytes(bytes: ArrayBuffer): string {
+/**
+ * Stage the base64 text of a document and return the id that claims it.
+ *
+ * Refusing (null) is reserved for the one document the budget cannot hold at
+ * all; anything else makes room by evicting the oldest entry. Oldest-first is
+ * the right order here because the entries are one-shot: the viewer claims its
+ * bytes within the two seconds its request waits, so an entry that is still
+ * staged is almost certainly one whose viewer never opened. Evicting the
+ * newest instead would fail the click that just happened in order to keep a
+ * document nobody is going to read.
+ */
+export function stagePdfBase64(
+  encoded: string,
+  maxBytes: number = MAX_STAGED_BYTES
+): string | null {
+  const bytes = base64ByteLength(encoded);
+  if (bytes > maxBytes) {
+    console.warn(`[SayLoud] not staging a ${bytes}-byte pdf; the worker may hold ${maxBytes}`);
+    return null;
+  }
+
+  for (const [oldestId, oldest] of staged) {
+    if (stagedBytes + bytes <= maxBytes) break;
+    drop(oldestId, oldest);
+  }
+
   const id = crypto.randomUUID();
   const expires = setTimeout(() => {
-    staged.delete(id);
+    const entry = staged.get(id);
+    if (entry) drop(id, entry);
   }, PDF_BYTES_TTL_MS);
   // Node (and therefore the unit tests) would otherwise keep the process alive
   // for the whole minute; a browser timer has no such handle.
   unref(expires);
-  staged.set(id, { bytes, expires });
+  staged.set(id, { encoded, bytes, expires });
+  stagedBytes += bytes;
   return id;
 }
 
-/** Take the bytes staged under `id`, which can only be done once. */
-export function takePdfBytes(id: string): ArrayBuffer | null {
+/** Take the base64 text staged under `id`, which can only be done once. */
+export function takePdfBase64(id: string): string | null {
   const entry = staged.get(id);
   if (!entry) return null;
+  drop(id, entry);
+  return entry.encoded;
+}
+
+/**
+ * The number of bytes a base64 string encodes, without decoding it.
+ *
+ * The four characters of a base64 group carry three bytes, and a trailing `=`
+ * (or `==`) pads a group that is missing one or two of them. A string that is
+ * not base64 at all still gets an answer: this only sizes a budget, and the
+ * viewer's `atob` is what decides whether the text was ever a document.
+ */
+export function base64ByteLength(encoded: string): number {
+  const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((encoded.length * 3) / 4) - padding);
+}
+
+/** Remove one entry and keep the running total in step. */
+function drop(id: string, entry: Staged): void {
   staged.delete(id);
+  stagedBytes -= entry.bytes;
   clearTimeout(entry.expires);
-  return entry.bytes;
 }
 
 function isBuiltInViewer(url: string): boolean {

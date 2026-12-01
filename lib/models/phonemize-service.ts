@@ -24,6 +24,17 @@ export interface PhonemizeServiceDeps {
 
 export class PhonemizeService {
   private phonemizer: RustPhonemizer | null = null;
+  /**
+   * The `init` in flight, so two messages arriving together pay for one
+   * instantiation.
+   *
+   * Cleared when it settles, either way: a failed start has to be retryable,
+   * and once it succeeds the instance below is the memo. Bumped over by
+   * `dispose()`, so a start that outlives it does not install itself into a
+   * service that has been let go.
+   */
+  private starting: Promise<void> | null = null;
+  private generation = 0;
 
   constructor(private readonly deps: PhonemizeServiceDeps = {}) {}
 
@@ -42,9 +53,27 @@ export class PhonemizeService {
       return;
     }
 
+    const running = this.starting;
+    if (running) return running;
+
+    const generation = this.generation;
     const created = (this.deps.create ?? (() => new RustPhonemizer()))();
-    await created.ready;
-    this.phonemizer = created;
+    const starting = created.ready.then(
+      () => {
+        this.starting = null;
+        // Disposed while the wasm was instantiating: the instance has no owner
+        // now, and installing it would make the next `init` return as though it
+        // had already been built.
+        if (generation !== this.generation) return;
+        this.phonemizer = created;
+      },
+      (error: unknown) => {
+        this.starting = null;
+        throw error;
+      }
+    );
+    this.starting = starting;
+    return starting;
   }
 
   /**
@@ -72,9 +101,16 @@ export class PhonemizeService {
    * wasm's linear memory — wasm-bindgen frees nothing on its own. This makes
    * that ordering a fact rather than a hope, and keeps the message meaningful
    * if the coordinator ever reuses a worker instead of replacing it.
+   *
+   * A start that is still in flight is forgotten too, and its generation bumped:
+   * otherwise the next `init` would await a start that has been disowned, and
+   * the one after that would find an instance installed by a promise nobody was
+   * waiting for any more.
    */
   dispose(): void {
     this.phonemizer = null;
+    this.starting = null;
+    this.generation += 1;
   }
 
   private require(): RustPhonemizer {

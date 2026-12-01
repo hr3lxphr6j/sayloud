@@ -9,7 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { browser } from 'wxt/browser';
-import { ReaderController } from '~/entrypoints/reader.content/ReaderController';
+import { ReaderController, type ReaderState } from '~/entrypoints/reader.content/ReaderController';
 import type { EngineStatus } from '~/lib/protocol';
 import type { ReadingDoc } from '~/lib/reading-doc';
 import { DEFAULT_SETTINGS, type Settings, type SettingsStore } from '~/lib/settings-store';
@@ -35,6 +35,7 @@ function fakePort() {
   const sent: unknown[] = [];
   const listeners = new Set<(message: unknown) => void>();
   let stale = false;
+  let disconnects = 0;
 
   return {
     port: {
@@ -42,11 +43,17 @@ function fakePort() {
         if (stale) throw new Error('Attempting to use a disconnected port object');
         sent.push(message);
       },
-      disconnect: () => {},
+      disconnect: () => {
+        disconnects += 1;
+      },
       onMessage: { addListener: (listener: (message: unknown) => void) => listeners.add(listener) },
       onDisconnect: { addListener: () => {} },
     },
     sent,
+    /** How many times the controller hung up on this port. */
+    get disconnects() {
+      return disconnects;
+    },
     goStale: () => {
       stale = true;
     },
@@ -55,6 +62,24 @@ function fakePort() {
       for (const listener of [...listeners]) listener(message);
     },
   };
+}
+
+/**
+ * A stand-in for `documentPictureInPicture`, enough to open a caption window.
+ *
+ * The real one needs a click in a real browser; this returns a window whose
+ * `close()` reports itself the way Chrome's does.
+ */
+function installCaptionApi(): void {
+  const pip = {
+    document: document.implementation.createHTMLDocument('caption'),
+    close: () => {},
+    addEventListener: () => {},
+  };
+  Object.defineProperty(window, 'documentPictureInPicture', {
+    configurable: true,
+    value: { requestWindow: () => Promise.resolve(pip) },
+  });
 }
 
 /** A status the engine might announce, for the reader's own reading of it. */
@@ -85,6 +110,142 @@ describe('ReaderController', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    Reflect.deleteProperty(window, 'documentPictureInPicture');
+  });
+
+  it('stops at a port that refuses its very first message', () => {
+    // A worker that is not accepting connections: the new port throws from
+    // `postMessage` before anything is sent. The reader used to answer that by
+    // opening another port from inside `connect`, which posted again — the
+    // retry was a synchronous recursion that ended in `RangeError: Maximum
+    // call stack size exceeded`, taking the content script with it.
+    document.body.innerHTML = '<article><p>One sentence here.</p></article>';
+
+    const refusing = fakePort();
+    refusing.goStale();
+    const connect = vi
+      .spyOn(browser.runtime, 'connect')
+      .mockImplementation(
+        () => refusing.port as unknown as ReturnType<typeof browser.runtime.connect>
+      );
+
+    const controller = new ReaderController();
+
+    expect(() => controller.connect()).not.toThrow();
+    // One attempt and a scheduled retry, not a synchronous loop.
+    expect(connect).toHaveBeenCalledTimes(1);
+    // The port it could not use was hung up, not merely forgotten: Chrome keeps
+    // the worker's half of a port alive until someone disconnects.
+    expect(refusing.disconnects).toBe(1);
+
+    controller.dispose();
+    document.body.innerHTML = '';
+  });
+
+  it('backs off further after each failed reconnect', () => {
+    // A flat 250 ms retry hammers a worker that is still restarting. The first
+    // try stays quick; each one after it waits twice as long, and the five
+    // tries span about 7.75 s before the reader gives up.
+    vi.useFakeTimers();
+    try {
+      const connect = vi.spyOn(browser.runtime, 'connect').mockImplementation(() => {
+        throw new Error('Could not establish connection. Receiving end does not exist.');
+      });
+
+      const controller = new ReaderController();
+      controller.connect();
+      expect(connect).toHaveBeenCalledTimes(1);
+
+      // 250 ms after the first failure.
+      vi.advanceTimersByTime(250);
+      expect(connect).toHaveBeenCalledTimes(2);
+
+      // The old retry was flat, so it would already be back here; the doubling
+      // one is not.
+      vi.advanceTimersByTime(250);
+      expect(connect).toHaveBeenCalledTimes(2);
+
+      // 500 ms after the second failure.
+      vi.advanceTimersByTime(250);
+      expect(connect).toHaveBeenCalledTimes(3);
+
+      // 250 + 500 + 1000 + 2000 + 4000, and then no more.
+      vi.advanceTimersByTime(7_000);
+      expect(connect).toHaveBeenCalledTimes(6);
+      vi.advanceTimersByTime(60_000);
+      expect(connect).toHaveBeenCalledTimes(6);
+
+      controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not report an orphaned extension once it was disposed', () => {
+    // The public way into `scheduleReconnect` is a timer, and `dispose` cancels
+    // it; calling it directly is what pins the order of the guards. A dead
+    // controller that checked the extension context first would call
+    // `orphan()` — a state change reported by a reader that has already left
+    // the page.
+    const controller = new ReaderController();
+    controller.dispose();
+    reloadExtension();
+
+    (controller as unknown as { scheduleReconnect(): void }).scheduleReconnect();
+
+    expect(controller.getState().error).not.toBe('orphaned');
+  });
+
+  it('stops notifying its listeners when it tears down', async () => {
+    // Closing the caption window reports `open: false` through the same
+    // callback the bar listens to. Disposing used to close the window before
+    // dropping the listeners, so every subscriber was handed one last state —
+    // from a controller whose port, timers and highlight were already gone.
+    installCaptionApi();
+    document.body.innerHTML = '<article><p>One sentence here.</p></article>';
+    const port = fakePort();
+    vi.spyOn(browser.runtime, 'connect').mockReturnValue(
+      port.port as unknown as ReturnType<typeof browser.runtime.connect>
+    );
+
+    const controller = new ReaderController();
+    controller.connect();
+    controller.toggleCaption();
+    // Let `requestWindow()` answer, so the window counts as open.
+    await Promise.resolve();
+
+    const seen: ReaderState[] = [];
+    controller.subscribe((state) => seen.push(state));
+
+    controller.dispose();
+
+    expect(seen).toEqual([]);
+  });
+
+  it('survives the second teardown a closed reader gets anyway', () => {
+    // `pagehide` and the close button both dispose, and WXT calls `remove`
+    // again when the context is invalidated. The second pass has to be a no-op
+    // rather than a second `stop` or a throw.
+    document.body.innerHTML = '<article><p>One sentence here.</p></article>';
+    const port = fakePort();
+    vi.spyOn(browser.runtime, 'connect').mockReturnValue(
+      port.port as unknown as ReturnType<typeof browser.runtime.connect>
+    );
+
+    const controller = new ReaderController();
+    controller.connect();
+    port.receive({ type: 'status', status: statusOf('playing', 0) });
+    port.sent.length = 0;
+
+    controller.dispose();
+    expect(() => controller.dispose()).not.toThrow();
+
+    expect(
+      port.sent.filter((message) => (message as { type?: string }).type === 'stop')
+    ).toHaveLength(1);
+    expect(port.disconnects).toBe(1);
+
+    document.body.innerHTML = '';
   });
 
   it('reports a reloaded extension instead of retrying into it', () => {
@@ -137,6 +298,8 @@ describe('ReaderController', () => {
 
     expect(stale.sent).toEqual([]);
     expect(fresh.sent).toContainEqual({ type: 'toggle' });
+    // The port nobody can use is hung up on the way to the new one.
+    expect(stale.disconnects).toBe(1);
 
     controller.dispose();
   });
@@ -646,5 +809,57 @@ describe('ReaderController auto-scrolling', () => {
     expect(scrollTo).not.toHaveBeenCalled();
 
     controller.dispose();
+  });
+
+  it('ignores a settings load that lands after disposal', async () => {
+    // The constructor's `load()` answers through a promise, and the reader can
+    // be closed before it does. Applying the preferences then would turn
+    // auto-scrolling back on and re-align the page — binding a fresh `scroll`
+    // listener to a container nothing will ever unsubscribe from.
+    let resolveLoad: (loaded: Settings) => void = () => {};
+    const load = new Promise<Settings>((resolve) => {
+      resolveLoad = resolve;
+    });
+    let publish: (loaded: Settings) => void = () => {};
+    const store = {
+      load: () => load,
+      subscribe: (listener: (loaded: Settings) => void) => {
+        publish = listener;
+        return () => {};
+      },
+    } as unknown as SettingsStore;
+
+    document.body.innerHTML =
+      '<div id="late-scroller" style="overflow-y:auto"><article><p>One sentence here. Another follows.</p></article></div>';
+    const scroller = document.querySelector('#late-scroller') as HTMLElement;
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 3_000 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 400 });
+    Object.defineProperty(scroller, 'scrollTop', { configurable: true, value: 0 });
+    Object.defineProperty(scroller, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ top: 0, bottom: 400, left: 0, right: 800 }),
+    });
+    Object.defineProperty(scroller, 'scrollTo', { configurable: true, value: vi.fn() });
+
+    const port = fakePort();
+    vi.spyOn(browser.runtime, 'connect').mockReturnValue(
+      port.port as unknown as ReturnType<typeof browser.runtime.connect>
+    );
+
+    const controller = new ReaderController(null, { settings: store });
+    controller.connect();
+    port.receive({ type: 'status', status: statusOf('playing', 1) });
+    // Turned off while the reader is still alive, so the late `true` is a real
+    // change and not a no-op.
+    publish({ ...DEFAULT_SETTINGS, autoScroll: false });
+
+    controller.dispose();
+
+    const relisten = vi.spyOn(scroller, 'addEventListener');
+    resolveLoad({ ...DEFAULT_SETTINGS, autoScroll: true });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(relisten).not.toHaveBeenCalled();
   });
 });

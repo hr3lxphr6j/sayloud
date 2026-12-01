@@ -16,6 +16,8 @@
  * channel: a worker's `message` event is not a trusted boundary, and a stale
  * worker from a previous version is a real possibility.
  */
+
+import { isProviderErrorCode } from '../providers/error-codes';
 import type { ProviderErrorCode } from '../providers/errors';
 import type { WordTiming } from '../providers/types';
 import type { Device } from './device';
@@ -129,8 +131,40 @@ const REPLY_TYPES: ReadonlySet<string> = new Set(['ready', 'loaded', 'counted', 
 /** True for one piece of a sentence that is ready to be spoken. */
 function isSynthesizePiece(value: unknown): value is SynthesizePiece {
   if (typeof value !== 'object' || value === null) return false;
-  const piece = value as { ipa?: unknown };
-  return typeof piece.ipa === 'string';
+  const piece = value as { ipa?: unknown; spans?: unknown };
+  if (typeof piece.ipa !== 'string') return false;
+  // The spans are the only part of a piece the engine does arithmetic on: each
+  // one says where a run of phonemes came from, and a malformed offset would be
+  // turned into a negative or NaN word timing rather than being caught here.
+  return piece.spans === undefined || isSpanList(piece.spans);
+}
+
+/** True for a list of word spans, as the phonemizer traces them. */
+function isSpanList(value: unknown): boolean {
+  return Array.isArray(value) && value.every(isSpan);
+}
+
+function isSpan(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const span = value as Record<string, unknown>;
+  return (
+    isFiniteNumber(span.charStart) &&
+    isFiniteNumber(span.charEnd) &&
+    isFiniteNumber(span.phonemeStart) &&
+    isFiniteNumber(span.phonemeEnd)
+  );
+}
+
+/** True for one word timing: a span in both character and audio space. */
+function isWordTiming(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const timing = value as Record<string, unknown>;
+  return (
+    isFiniteNumber(timing.charStart) &&
+    isFiniteNumber(timing.charEnd) &&
+    isFiniteNumber(timing.startMs) &&
+    isFiniteNumber(timing.endMs)
+  );
 }
 
 /** True for a well-formed request. */
@@ -186,10 +220,22 @@ export function isWorkerReply(value: unknown): value is WorkerReply {
     case 'counted':
       return typeof message.tokens === 'number' && message.tokens >= 0;
     case 'pcm':
-      return message.pcm instanceof Float32Array && typeof message.sampleRate === 'number';
+      return (
+        message.pcm instanceof Float32Array &&
+        // A rate of zero or a negative one would make every sample position
+        // divide into nonsense, and the timeline is built from it.
+        isFiniteNumber(message.sampleRate) &&
+        message.sampleRate > 0 &&
+        (message.timings === undefined ||
+          (Array.isArray(message.timings) && message.timings.every(isWordTiming)))
+      );
     case 'error':
-      return typeof message.code === 'string' && typeof message.message === 'string';
+      return isProviderErrorCode(message.code) && typeof message.message === 'string';
     default:
       return false;
   }
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
 }

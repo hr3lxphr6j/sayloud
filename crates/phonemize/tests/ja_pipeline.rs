@@ -110,6 +110,44 @@ fn falls_back_to_the_surface_when_the_dictionary_has_no_reading() {
 }
 
 #[test]
+fn katakana_pieces_keep_their_offsets_across_whitespace() {
+    let Some(segmenter) = segmenter() else {
+        return;
+    };
+
+    // lindera drops ASCII whitespace instead of emitting it as a token, so a
+    // piece's character position cannot be recovered by adding up the preceding
+    // surfaces. The ideographic space *is* a token, which is why both shapes are
+    // here. Before the byte offsets were used, the second piece of 東京 大学
+    // started at the space (2) rather than at 大 (3).
+    for text in [
+        "東京 大学",
+        " 東京 大学",
+        "東京 大学 ",
+        "東京\t大学",
+        "東京\n大学",
+        "東京\u{3000}大学",
+        "Ａ Ｂ",
+        "  ",
+    ] {
+        let tokens = segmenter.tokenize(text).expect("segments");
+        let pieces = segmenter
+            .read_as_katakana_pieces(text)
+            .expect("the pieces are readable");
+
+        assert_eq!(tokens.len(), pieces.len(), "{text:?}");
+        for (token, piece) in tokens.iter().zip(&pieces) {
+            let surface: String = text
+                .chars()
+                .skip(piece.start)
+                .take(piece.surface_len)
+                .collect();
+            assert_eq!(surface, token.surface, "{text:?} piece {piece:?}");
+        }
+    }
+}
+
+#[test]
 fn splits_a_sentence_into_words() {
     let Some(segmenter) = segmenter() else {
         return;
@@ -291,17 +329,12 @@ fn phonemizes_a_whole_english_sentence_now_that_numerals_are_read() {
 
 #[test]
 fn every_language_the_frontend_lists_reaches_a_pipeline() {
-    // This test used to be `reports_a_language_whose_pipeline_is_not_built_yet`,
-    // asserting that `zh` came back `pipeline-not-implemented`. That error has no
-    // language left to fire for, and what is worth checking now is the property
-    // that replaced it: every language the frontend table lists reaches a
-    // pipeline, and the only thing an unprepared instance is missing is a
-    // dictionary.
-    //
-    // Written as a loop over the table rather than as three assertions, so that
-    // adding a language to `supported_languages` without a pipeline shows up here
-    // as a `pipeline-not-implemented` failure rather than as a new test someone
-    // has to remember to write.
+    // Every language the frontend table lists reaches a pipeline, and the only
+    // thing an unprepared instance is missing is a dictionary. `pipeline-
+    // not-implemented` used to be the answer for Chinese while its pipeline was
+    // being ported; that variant is gone (the last language reached a pipeline),
+    // so the property this test pins is that the dispatch is total rather than
+    // that a particular error is stable.
     let phonemizer = phonemize::Phonemizer::new();
 
     for lang in ["zh-CN", "ja-JP"] {
@@ -310,8 +343,8 @@ fn every_language_the_frontend_lists_reaches_a_pipeline() {
             lang: lang.to_string(),
         };
 
-        // Not `pipeline-not-implemented`: the pipeline is there, the word list is
-        // not. The two are different problems with different fixes, which is the
+        // Not a missing pipeline: the pipeline is there, the word list is not.
+        // The two are different problems with different fixes, which is the
         // distinction `PhonemizeError` exists to make.
         let error = phonemizer
             .phonemize_with("你好", &options)
@@ -328,21 +361,6 @@ fn every_language_the_frontend_lists_reaches_a_pipeline() {
         lang: "en-US".to_string(),
     };
     assert!(phonemizer.phonemize_with("hello", &options).is_ok());
-}
-
-#[test]
-fn the_unwired_language_code_is_still_stable() {
-    // `pipeline-not-implemented` is unreachable through `phonemize_with` today —
-    // see the test above — but the variant stays as the honest answer for the
-    // next language added to `supported_languages` before its pipeline exists,
-    // and the JavaScript side switches on the code. Pinned directly, because no
-    // call can reach it.
-    let error = phonemize::PhonemizeError::NotImplemented {
-        lang: "xx".to_string(),
-    };
-
-    assert_eq!(error.code(), "pipeline-not-implemented");
-    assert!(error.to_string().contains("xx"));
 }
 
 #[test]

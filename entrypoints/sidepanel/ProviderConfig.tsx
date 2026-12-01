@@ -176,7 +176,13 @@ export function ProviderConfigPanel({
                       checked={inUse}
                       disabled={!activatable}
                       aria-label={t('provider.use', { service: t(schema.labelKey) })}
-                      onChange={() => void activate(id)}
+                      onChange={() => {
+                        // A storage failure must not become an unhandled
+                        // rejection; the list simply stays as it was.
+                        void activate(id).catch((error: unknown) => {
+                          console.error('[SayLoud] cannot activate the provider', error);
+                        });
+                      }}
                     />
                     <StatusDot state={inUse ? 'active' : config ? 'configured' : 'empty'} />
                   </label>

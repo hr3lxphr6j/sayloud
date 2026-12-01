@@ -19,8 +19,8 @@ fn reference(text: &str) -> String {
     }
 
     let patterns = PATTERNS.get_or_init(|| {
-        let conventions = convention_keys();
-        let mut patterns: Vec<(String, regex::Regex, String)> = merged_tables()
+        let conventions = convention_keys_for_test();
+        let mut patterns: Vec<(String, regex::Regex, String)> = merged_tables_for_test()
             .into_iter()
             .filter_map(|(key, expansion)| {
                 let escaped = regex::escape(&key);
@@ -68,7 +68,7 @@ fn reference(text: &str) -> String {
 #[test]
 fn the_engine_swap_changes_nothing_over_these_inputs() {
     let mut carriers = Vec::new();
-    for key in merged_tables().keys() {
+    for key in merged_tables_for_test().keys() {
         for (before, after) in [
             ("", ""),
             (" ", " "),
@@ -387,7 +387,7 @@ fn a_convention_is_matched_exactly_so_prose_survives() {
     assert_eq!(fix_contractions("It's kk"), "it is okay");
     assert_eq!(fix_contractions("It's rn"), "it is right now");
     // The rule selects exactly these keys from the shipped table.
-    let mut picked: Vec<String> = convention_keys().into_iter().collect();
+    let mut picked: Vec<String> = convention_keys_for_test().into_iter().collect();
     picked.sort_unstable();
     assert_eq!(picked, ["b4", "bc", "kk", "r ", "rn", "u", "ur"]);
     assert!(!is_a_convention_rather_than_a_word("y'all"));
@@ -410,7 +410,7 @@ fn has_apostrophe_knows_the_apostrophes_the_tables_are_keyed_with() {
         '\'', '\u{2019}', '\u{02bc}', '\u{2018}', '\u{201b}', '\u{ff07}',
     ];
     let mut used = false;
-    for key in merged_tables().keys() {
+    for key in merged_tables_for_test().keys() {
         for ch in key.chars() {
             if candidates.contains(&ch) {
                 used = true;

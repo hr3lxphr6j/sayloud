@@ -92,11 +92,19 @@ export function VoicePicker({ schema, provider, config, store, onSaved }: VoiceP
     setStatus((current) => (current.kind === 'quiet' ? { kind: 'idle' } : current));
   }, [configKey]);
 
-  useEffect(() => () => inFlight.current?.cancel(), []);
+  useEffect(
+    () => () => {
+      inFlight.current?.cancel();
+      // A late answer after unmount must not find itself still current.
+      inFlight.current = null;
+    },
+    []
+  );
 
-  // Auto-load voices when the component mounts or config changes
+  // Auto-load voices when the component mounts or config changes. A change
+  // while a request is running still starts a new one: `onLoad` cancels the
+  // request made for the config that was on screen before this one.
   useEffect(() => {
-    if (status.kind === 'running') return;
     if (voices === null || loadedKey !== configKey) {
       void onLoad();
     }
@@ -111,6 +119,9 @@ export function VoicePicker({ schema, provider, config, store, onSaved }: VoiceP
 
     try {
       const listed = await provider.listVoices(config, deadline.signal);
+      // A newer request (the config was edited again) or an unmount replaced
+      // this one. Its list belongs to a config that is no longer on screen.
+      if (inFlight.current !== deadline) return;
       setVoices(listed);
       setLoadedKey(configKey);
       setStatus(
@@ -124,6 +135,9 @@ export function VoicePicker({ schema, provider, config, store, onSaved }: VoiceP
             }
       );
     } catch (error) {
+      // A superseded request is not the one the line describes; whichever
+      // request replaced it owns the status from now on.
+      if (inFlight.current !== deadline) return;
       // Quiet on purpose. A list that could not be fetched is not something the
       // reader has to act on, and the manual id box below still works — while a
       // red failure would fire every time someone opens a row whose key is not

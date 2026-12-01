@@ -343,6 +343,7 @@ export const ja: Record<MessageKey, string> = {
   'pdf.sidebar.contents': '目次',
   'pdf.sidebar.empty': '目次はありません',
   'pdf.sidebar.toggle': 'サムネイルを表示',
+  'pdf.sidebar.resize': 'サイドバーの幅を調整',
   'pdf.download': 'PDF をダウンロード',
   'pdf.fit-width': '幅に合わせる',
   'pdf.page.previous': '前のページ',

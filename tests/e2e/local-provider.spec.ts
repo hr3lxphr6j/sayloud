@@ -42,6 +42,16 @@ function tierKeys(tier: string): string[] {
   return files.map((file) => `${CANONICAL_HOST}${REPO}/resolve/main/${file}`);
 }
 
+/**
+ * A stand-in for the model host. The downloader checks what it caches, so the
+ * `.json` files have to parse; the weights only have to not look like a page.
+ */
+function modelFile(url: string): { body: string; contentType: string } {
+  return url.endsWith('.json')
+    ? { body: '{}', contentType: 'application/json' }
+    : { body: 'model-bytes', contentType: 'application/octet-stream' };
+}
+
 /** Open the panel, the way clicking the toolbar icon would. */
 async function openPanel(context: BrowserContext, extensionId: string): Promise<Page> {
   const page = await context.newPage();
@@ -119,7 +129,7 @@ test('renders the model, and downloads it from the source', async ({
 }) => {
   await useLocal(serviceWorker, 'fp32');
   await context.route('https://huggingface.co/**', (route) =>
-    route.fulfill({ status: 200, body: 'model-bytes', contentType: 'application/octet-stream' })
+    route.fulfill({ status: 200, ...modelFile(route.request().url()) })
   );
 
   const panel = await openPanel(context, extensionId);
@@ -162,11 +172,7 @@ test('cancels a download, then deletes the model in use', async ({
   let delayMs = 0;
   await context.route('https://huggingface.co/**', async (route) => {
     if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
-    await route.fulfill({
-      status: 200,
-      body: 'model-bytes',
-      contentType: 'application/octet-stream',
-    });
+    await route.fulfill({ status: 200, ...modelFile(route.request().url()) });
   });
 
   const panel = await openPanel(context, extensionId);

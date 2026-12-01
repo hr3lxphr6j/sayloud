@@ -161,7 +161,8 @@ export function scrollBehavior(): ScrollBehavior {
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (reduced) return 'auto';
-  if (!('scrollBehavior' in document.documentElement.style)) return 'auto';
+  if (!document.documentElement || !('scrollBehavior' in document.documentElement.style))
+    return 'auto';
   return 'smooth';
 }
 

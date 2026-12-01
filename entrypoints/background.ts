@@ -16,6 +16,7 @@ import type { RouterPort } from '~/lib/router';
 import { isOwnNonTabSender, isOwnSender, onAsyncMessage } from '~/lib/runtime';
 import { applyPlaybackSettings } from '~/lib/settings-effects';
 import { DEFAULT_SETTINGS, type Settings } from '~/lib/settings-store';
+import { isDocumentLoad, TabPorts } from '~/lib/tab-tracking';
 
 /** Emitted by WXT from `entrypoints/reader.content.tsx`. */
 const CONTENT_SCRIPT = '/content-scripts/reader.js';
@@ -46,15 +47,23 @@ export default defineBackground(() => {
       runtime: browser.runtime,
       events: browser.runtime.onMessage,
     },
+    // Every settings value this worker applies, the first one included: the
+    // container reads the saved settings once and reports them before `ready`
+    // resolves, so a session that starts on `ready` speaks at the saved rate
+    // and volume rather than at the defaults.
+    onSettings: applySettings,
   });
 
-  // Track which tabs have active content scripts via their port connections.
-  const activeTabs = new Set<number>();
+  // Which tabs have a reader connected, by the port it connected with.
+  const activeTabs = new TabPorts<Browser.runtime.Port>();
 
-  // The settings are read once and then kept in step through `onChanged`:
-  // `tabs.onActivated` needs the current value synchronously, and a storage
-  // read there could let a pause land after a newer session had started.
-  // Until the first read lands, the defaults are what a tab switch sees.
+  /**
+   * The settings this worker has.
+   *
+   * `tabs.onActivated` needs the current value synchronously, and a storage
+   * read there could let a pause land after a newer session had started. Until
+   * the first read lands, the defaults are what a tab switch sees.
+   */
   let settings: Settings = DEFAULT_SETTINGS;
 
   /**
@@ -75,8 +84,15 @@ export default defineBackground(() => {
     });
   };
 
-  const applySettings = (next: Settings): void => {
-    const previous = settings;
+  /**
+   * Every settings value, in the order this worker learned it.
+   *
+   * The container reads the saved settings once and calls this before
+   * `ready` resolves; later values arrive through the same subscription when
+   * another context saves a change. Applied here rather than in the container
+   * because the interception rule is this worker's alone.
+   */
+  function applySettings(next: Settings, previous: Settings): void {
     settings = next;
     applyPlaybackSettings(app.engine, previous, next);
     applyIntercept(next.interceptPdf);
@@ -86,22 +102,14 @@ export default defineBackground(() => {
     if (cachePolicyChanged(previous, next)) {
       void pushCachePolicy(browser.runtime, next.cache);
     }
-  };
-  app.settings.subscribe(applySettings);
-  void app.settings
-    .load()
-    .then(applySettings)
-    .catch((error: unknown) => {
-      console.error('[SayLoud] cannot apply the saved settings', error);
-      // An unreadable preference is not a reason to keep intercepting: drop
-      // the rule rather than leaving one that no setting accounts for.
-      applyIntercept(false);
-    });
+  }
 
   // The engine resolves a voice synchronously per sentence, so the cache has to
   // be refreshed out of band whenever Chrome's voice list changes.
   browser.tts.onVoicesChanged.addListener(() => {
-    void app.voices.refresh();
+    void app.voices.refresh().catch((error: unknown) => {
+      console.warn('[SayLoud] cannot refresh the voice list', error);
+    });
   });
 
   // The provider and the chosen voice decide which speaker is speaking, so a
@@ -124,7 +132,12 @@ export default defineBackground(() => {
   });
 
   browser.action.onClicked.addListener((tab) => {
-    void activate(tab.id);
+    // Nothing awaits the click, so a rejection here would only reach the
+    // console as an unhandled rejection — one that names no operation. Which
+    // tab failed, and that it was the toolbar click, is all this can say.
+    void activate(tab.id).catch((error: unknown) => {
+      console.error('[SayLoud] cannot start the reader in this tab', error);
+    });
   });
 
   // The reader's gear. `sidePanel.open()` is called before anything is awaited
@@ -173,9 +186,16 @@ export default defineBackground(() => {
   // The request is made by `pullCachePolicy` in the offscreen document, which is
   // not in a tab; a content script has one, so this is the boundary that keeps
   // a page from asking what the user's cache budget is.
+  //
+  // The answer waits for `ready`: until the first read lands, `settings` still
+  // holds the defaults, and a document told 200 MB before the saved 50 MB
+  // arrived would keep that budget until the user changed it again.
   onAsyncMessage(
     isCachePolicyRequest,
-    async () => cachePolicyMessage(settings.cache),
+    async () => {
+      await app.ready;
+      return cachePolicyMessage(settings.cache);
+    },
     isOwnNonTabSender
   );
 
@@ -198,26 +218,35 @@ export default defineBackground(() => {
     // from anywhere else is not one this worker will speak to.
     if (port.sender?.id !== browser.runtime.id) return;
     const tabId = port.sender?.tab?.id;
-    if (tabId !== undefined) activeTabs.add(tabId);
+    if (tabId !== undefined) activeTabs.bind(tabId, port);
 
     app.router.handlePort(toRouterPort(port));
 
     port.onDisconnect.addListener(() => {
-      if (tabId !== undefined) activeTabs.delete(tabId);
+      // Only the port the tab is connected with may mark it gone. A reader that
+      // reconnected leaves the old port's disconnect to land after the new one
+      // is in place, and forgetting the tab then would make the next toolbar
+      // click inject a second reader into a tab that already has one.
+      if (tabId !== undefined) activeTabs.release(tabId, port);
     });
   });
 
   browser.tabs.onRemoved.addListener((tabId) => {
     app.router.handleTabRemoved(tabId);
-    activeTabs.delete(tabId);
+    activeTabs.forget(tabId);
   });
 
   browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    if (changeInfo.url) {
-      app.router.handleTabUpdated(tabId, changeInfo);
-      // Navigation resets the content script, so treat it as gone.
-      activeTabs.delete(tabId);
-    }
+    // A URL change is not a navigation. Chrome reports one for a hash change
+    // and for `history.pushState`, which are the same document at a new
+    // address, and ending the session on those would stop the reading in every
+    // single-page app that updates its address as it goes. `status: 'loading'`
+    // is what marks a document load; the same-document ones carry a `url` and
+    // nothing else.
+    if (!isDocumentLoad(changeInfo)) return;
+    app.router.handleTabUpdated(tabId, changeInfo);
+    // The new document has no content script, so treat this tab as gone.
+    activeTabs.forget(tabId);
   });
 
   // Switching tabs only pauses when the user asked it to; the router owns that

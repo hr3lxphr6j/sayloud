@@ -8,16 +8,12 @@ import {
   scrollFrame,
   sentenceRect,
 } from '~/lib/autoscroll';
+import { isEngineEvent } from '~/lib/engine-event';
 import { extractBlocks } from '~/lib/extractor';
 import { Highlighter, installHighlightStyles } from '~/lib/highlighter';
 import { createTranslator, resolveLang, type Translator } from '~/lib/i18n';
 import { PORT_NAME } from '~/lib/port';
-import {
-  type EngineCommand,
-  type EngineEvent,
-  type EngineStatus,
-  isVoiceSelectionError,
-} from '~/lib/protocol';
+import { type EngineCommand, type EngineStatus, isVoiceSelectionError } from '~/lib/protocol';
 import { buildReadingDoc, type ReadingDoc, toEngineSentences } from '~/lib/reading-doc';
 import type { Settings, SettingsStore } from '~/lib/settings-store';
 import { type CaptionState, CaptionWindow } from './CaptionWindow';
@@ -545,15 +541,16 @@ export class ReaderController {
     // A message already in flight when the reader was closed: the port is gone
     // and so is everything this would touch (highlight, caption, listeners).
     if (this.disposed) return;
-    if (!message || typeof message !== 'object') return;
-    const event = message as EngineEvent;
+    // A message from a worker of another version, or from anything else that
+    // found the port: the reader only acts on the events it knows the shape of.
+    if (!isEngineEvent(message)) return;
 
-    switch (event.type) {
+    switch (message.type) {
       case 'status':
-        this.onStatus(event.status);
+        this.onStatus(message.status);
         return;
       case 'word':
-        this.onWord(event.index, event.charStart, event.charEnd);
+        this.onWord(message.index, message.charStart, message.charEnd);
         return;
       case 'session-lost': {
         // The worker was recycled and could not rebuild the session. Nothing

@@ -53,7 +53,7 @@ use piper_plus_g2p::Phonemizer;
 /// There is no "unknown word" variant on purpose: a word the dictionary does not
 /// have is read by rule, and a word the rules cannot read is spelled — neither is
 /// a failure. What is left is the two ways the machinery itself can break.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum EnglishError {
     /// The dictionary embedded in this module was rejected.
     ///
@@ -61,8 +61,10 @@ pub enum EnglishError {
     /// and `the_dictionary_has_the_words_this_module_claims` reads it — but it is
     /// a `Result` rather than an `expect` because a panic inside the wasm takes
     /// the whole worker with it.
+    #[error("{}: the embedded CMU dictionary is unusable: {detail}", self.code())]
     Dictionary { detail: String },
     /// The phonemizer itself refused the input.
+    #[error("{}: could not phonemize: {detail}", self.code())]
     Phonemize { detail: String },
 }
 
@@ -76,20 +78,6 @@ impl EnglishError {
         }
     }
 }
-
-impl std::fmt::Display for EnglishError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: ", self.code())?;
-        match self {
-            Self::Dictionary { detail } => {
-                write!(f, "the embedded CMU dictionary is unusable: {detail}")
-            }
-            Self::Phonemize { detail } => write!(f, "could not phonemize: {detail}"),
-        }
-    }
-}
-
-impl std::error::Error for EnglishError {}
 
 /// English text to IPA, through the CMU Pronouncing Dictionary and then, for a
 /// word the dictionary does not have, through the NRL 7948 rules.

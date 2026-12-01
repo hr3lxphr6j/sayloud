@@ -158,7 +158,12 @@ function SourceCard({ models }: SourceCardProps) {
     touched.current = true;
     setHost(next.host);
 
-    if (next.host === 'custom' && !isMirrorUrl(customUrl)) {
+    // The URL the event carries, not the one from the last render. `input`
+    // and `change` can arrive in the same turn, and state has not caught up
+    // with the first by the time the second is handled — validating the
+    // rendered copy would check the value before the edit.
+    const customHostUrl = next.customHostUrl;
+    if (next.host === 'custom' && !isMirrorUrl(customHostUrl)) {
       setInvalid(true);
       setSaved(false);
       setFailure(null);
@@ -166,7 +171,7 @@ function SourceCard({ models }: SourceCardProps) {
     }
     if (!store) return;
 
-    store.setSource(next).then(
+    store.setSource(next.host === 'custom' ? { host: 'custom', customHostUrl } : next).then(
       (stored) => {
         setHost(stored.host);
         setCustomUrl(stored.customHostUrl ?? '');
@@ -248,7 +253,7 @@ function SourceCard({ models }: SourceCardProps) {
         </p>
       )}
       {failure !== null && (
-        <p class="result error" role="status">
+        <p class="result error" role="alert">
           {t('model.source.save-failed', { detail: failure })}
         </p>
       )}

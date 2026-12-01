@@ -22,9 +22,13 @@ if ! command -v wasm-pack >/dev/null 2>&1; then
 fi
 
 # `--out-dir` is resolved relative to the crate directory, not the repo root.
+# `-- --locked` is passed through to `cargo build`: the release wasm embeds the
+# dictionaries and the dependency graph, so a build that silently resolves a
+# newer patch of `rustfst` or `lindera` is not the module that was tested.
 wasm-pack build crates/phonemize \
   --target web \
   --out-dir ../../lib/models/phonemize-wasm \
-  --release
+  --release \
+  -- --locked
 
 echo "phonemize.wasm built to lib/models/phonemize-wasm/"

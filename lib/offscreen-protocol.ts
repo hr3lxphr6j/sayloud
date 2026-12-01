@@ -14,6 +14,8 @@
  */
 import { isModelSource, type ModelSource } from './models/urls';
 import { messageTypeOf } from './models/worker-message';
+import { parseStoredConfig } from './providers/config-schema';
+import { isProviderErrorCode } from './providers/error-codes';
 import type { ProviderErrorCode } from './providers/errors';
 import type { ProviderConfig } from './providers/types';
 import type { CacheSettings } from './settings-store';
@@ -203,9 +205,12 @@ const EVENT_TYPES: ReadonlySet<string> = new Set([
 /**
  * True for a well-formed command.
  *
- * Only the envelope is checked: `config` is re-validated by
- * `parseStoredConfig` on the way out of storage, and re-checking a whole
- * provider config here would duplicate that schema.
+ * The `config` a `synthesize` or `prefetch` carries is checked against the same
+ * table `chrome.storage.local` is checked against: it is a `ProviderConfig`, it
+ * reaches a provider adapter, and a message that is not one is not worth
+ * synthesising with. Checking it here rather than per adapter also means the
+ * required fields — a subscription key, a region — are refused before the
+ * document starts working on a request that cannot succeed.
  */
 export function isOffscreenCommand(value: unknown): value is OffscreenCommand {
   const type = messageTypeOf(value);
@@ -219,15 +224,13 @@ export function isOffscreenCommand(value: unknown): value is OffscreenCommand {
         typeof message.text === 'string' &&
         typeof message.voiceId === 'string' &&
         typeof message.lang === 'string' &&
-        typeof message.config === 'object' &&
-        message.config !== null
+        parseStoredConfig(message.config) !== null
       );
     case 'prefetch':
       return (
         Array.isArray(message.items) &&
         message.items.every(isPrefetchItem) &&
-        typeof message.config === 'object' &&
-        message.config !== null
+        parseStoredConfig(message.config) !== null
       );
     case 'play':
       return isNonEmptyString(message.id) && isFiniteNumber(message.startTimeMs);
@@ -258,7 +261,7 @@ export function isOffscreenEvent(value: unknown): value is OffscreenEvent {
     case 'word':
       return isFiniteNumber(message.charStart) && isFiniteNumber(message.charEnd);
     case 'error':
-      return typeof message.code === 'string' && typeof message.message === 'string';
+      return isOffscreenErrorCode(message.code) && typeof message.message === 'string';
     default:
       return true;
   }
@@ -268,6 +271,17 @@ function isPrefetchItem(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return false;
   const item = value as { text?: unknown; voiceId?: unknown };
   return typeof item.text === 'string' && typeof item.voiceId === 'string';
+}
+
+/**
+ * True for a code the engine above knows how to name.
+ *
+ * A provider's codes travel with the message, plus the two that can only happen
+ * in the offscreen document. Anything else would reach the panel as a code it
+ * has no sentence for.
+ */
+function isOffscreenErrorCode(value: unknown): value is OffscreenErrorCode {
+  return value === 'audio-error' || isProviderErrorCode(value);
 }
 
 function isNonEmptyString(value: unknown): value is string {

@@ -37,3 +37,21 @@ export function sse(...payloads: unknown[]): string {
 export function base64Of(text: string): string {
   return btoa(text);
 }
+
+/**
+ * A response whose body dies after the headers, as a dropped connection does.
+ *
+ * Used with `vi.stubGlobal('fetch', async () => brokenBodyResponse(...))`. MSW
+ * eagerly buffers what a handler returns, so a stream that errors inside a
+ * handler rejects the *request* instead of the provider's body read; stubbing
+ * `fetch` keeps the failure where a real dropped connection puts it.
+ */
+export function brokenBodyResponse(contentType = 'text/plain'): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('partial'));
+      controller.error(new TypeError('terminated'));
+    },
+  });
+  return new Response(stream, { status: 200, headers: { 'Content-Type': contentType } });
+}

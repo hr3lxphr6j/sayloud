@@ -423,6 +423,33 @@ describe('ReaderController', () => {
     document.body.innerHTML = '';
   });
 
+  it('ignores an event it cannot read instead of failing on it', () => {
+    // A worker from another version, or anything else that found the port. The
+    // reader used to cast the message and switch on it, so a `status` without a
+    // phase threw out of the port's listener — inside a content script, where
+    // the stack goes nowhere.
+    document.body.innerHTML = '<article><p>One sentence here.</p></article>';
+
+    const port = fakePort();
+    vi.spyOn(browser.runtime, 'connect').mockReturnValue(
+      port.port as unknown as ReturnType<typeof browser.runtime.connect>
+    );
+
+    const controller = new ReaderController();
+    controller.connect();
+
+    const before = controller.getState();
+    expect(() => port.receive({ type: 'status' })).not.toThrow();
+    expect(() => port.receive({ type: 'status', status: { phase: 'jumping' } })).not.toThrow();
+    expect(() => port.receive({ type: 'word', index: 0 })).not.toThrow();
+    expect(() => port.receive('status')).not.toThrow();
+
+    expect(controller.getState()).toEqual(before);
+
+    controller.dispose();
+    document.body.innerHTML = '';
+  });
+
   it('hands the hint the words the service failed with', () => {
     document.body.innerHTML = '<article><p>One sentence here.</p></article>';
 

@@ -52,7 +52,12 @@ export default defineContentScript({
             onOpenSettings={() => {
               // Sent synchronously: `sidePanel.open()` in the worker needs the
               // click's transient activation, which an `await` here would spend.
-              void browser.runtime.sendMessage({ type: OPEN_SETTINGS });
+              // The reply is not needed, but a rejection is: an extension
+              // context reloaded under this page rejects here, and an
+              // unhandled rejection in a content script is invisible.
+              void browser.runtime.sendMessage({ type: OPEN_SETTINGS }).catch((error: unknown) => {
+                console.warn('[SayLoud] cannot ask for the settings panel', error);
+              });
             }}
             onClose={() => ui.remove()}
           />,

@@ -769,7 +769,18 @@ describe('AudioWorker', () => {
       ],
       ['localhost', { provider: 'openai-compat', baseUrl: 'http://localhost:8880/v1' }, 1],
       ['127.0.0.1', { provider: 'openai-compat', baseUrl: 'http://127.0.0.1:8880/v1' }, 1],
+      ['another loopback', { provider: 'openai-compat', baseUrl: 'http://127.0.0.2:8880/v1' }, 1],
       ['IPv6 loopback', { provider: 'openai-compat', baseUrl: 'http://[::1]:8880/v1' }, 1],
+      [
+        'a localhost subdomain',
+        { provider: 'openai-compat', baseUrl: 'http://kokoro.localhost:8880/v1' },
+        1,
+      ],
+      [
+        'a host that merely starts with localhost',
+        { provider: 'openai-compat', baseUrl: 'https://localhost.example.com/v1' },
+        2,
+      ],
       ['an unparsable url', { provider: 'openai-compat', baseUrl: 'not a url' }, 2],
     ])('is %s', (_label, config, expected) => {
       expect(prefetchConcurrency(config)).toBe(expected);

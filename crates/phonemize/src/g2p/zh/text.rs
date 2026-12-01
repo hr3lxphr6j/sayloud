@@ -196,8 +196,7 @@ pub fn split_runs(text: &str) -> Vec<ZhRun> {
 pub fn split_runs_spanned(text: &SpannedText) -> Vec<SpannedZhRun> {
     let mut runs: Vec<SpannedZhRun> = Vec::new();
 
-    let mut index = 0usize;
-    for character in text.text().chars() {
+    for (index, character) in text.text().chars().enumerate() {
         let kind = classify(character);
         let extends_last = match runs.last_mut() {
             Some(last) if last.run.kind() == kind => {
@@ -212,7 +211,6 @@ pub fn split_runs_spanned(text: &SpannedText) -> Vec<SpannedZhRun> {
                 start: index,
             });
         }
-        index += 1;
     }
 
     runs

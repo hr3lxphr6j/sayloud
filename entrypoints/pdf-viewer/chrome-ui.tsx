@@ -292,6 +292,7 @@ export function sidebarLabels(t: Translator): SidebarLabels {
     pages: t('pdf.sidebar.pages'),
     contents: t('pdf.sidebar.contents'),
     empty: t('pdf.sidebar.empty'),
+    resize: t('pdf.sidebar.resize'),
   };
 }
 
@@ -371,9 +372,14 @@ function ChromeBody({
               <SvgIcon name="info" />
             </button>
             {/* Keep .pdf-order-hint in the DOM so e2e tests can assert on it;
-                visually it only shows on hover via the tooltip below. */}
-            <p class="pdf-order-hint sr-only">{t('pdf.order.hint')}</p>
-            <div class="pdf-info-tooltip" role="tooltip">
+                visually it only shows on hover via the tooltip below. The
+                button's aria-label is the one copy the accessibility tree
+                gets: the hint is a sentence, and reading it three times —
+                name, hidden paragraph and tooltip — is what used to happen. */}
+            <p class="pdf-order-hint sr-only" aria-hidden="true">
+              {t('pdf.order.hint')}
+            </p>
+            <div class="pdf-info-tooltip" role="tooltip" aria-hidden="true">
               {t('pdf.order.hint')}
             </div>
           </div>

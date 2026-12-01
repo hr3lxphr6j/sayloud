@@ -1,7 +1,7 @@
 // @vitest-environment node
 // MSW patches Node's global fetch; happy-dom's fetch is not intercepted.
 import { HttpResponse, http } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ProviderConfig, VolcengineConfig } from '~/lib/providers/types';
 import {
   DEFAULT_BASE_URL,
@@ -13,7 +13,7 @@ import {
   supportsTimings,
   VolcengineProvider,
 } from '~/lib/providers/volcengine';
-import { base64Of, server, useMswServer } from './server';
+import { base64Of, brokenBodyResponse, server, useMswServer } from './server';
 
 useMswServer();
 
@@ -518,6 +518,19 @@ describe('error mapping', () => {
     await expect(
       provider.synthesize({ text: '你好', voiceId: 'voice-1', signal }, config())
     ).rejects.toMatchObject({ code: 'network-error' });
+  });
+
+  it('classifies a stream that dies mid-read as network-error', async () => {
+    // The chunked body is read as text after the headers arrive; a drop here
+    // must not surface as a bare TypeError.
+    vi.stubGlobal('fetch', async () => brokenBodyResponse());
+    try {
+      await expect(
+        provider.synthesize({ text: '你好', voiceId: 'voice-1', signal }, config())
+      ).rejects.toMatchObject({ name: 'ProviderError', code: 'network-error' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

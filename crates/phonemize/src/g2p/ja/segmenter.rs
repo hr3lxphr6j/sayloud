@@ -127,18 +127,31 @@ const PRONUNCIATION_FIELD: &str = "phonological_surface_form";
 pub struct JaToken {
     pub surface: String,
     pub pronunciation: Option<String>,
+    /// Byte offset of the token's first character in the input.
+    ///
+    /// Kept because the surfaces are *not* contiguous: lindera drops ASCII
+    /// whitespace and never emits it as a token, so summing surface lengths is
+    /// not the same as walking the input. `read_as_katakana_pieces` uses these
+    /// to place each piece; see [`SegmenterJa::read_as_katakana_pieces`].
+    pub byte_start: usize,
+    /// Byte offset one past the token's last character in the input.
+    pub byte_end: usize,
 }
 
 /// Why a Japanese dictionary could not be used.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SegmenterError {
     /// The container is not a tar archive, or an entry in it is unreadable.
+    #[error("{}: dictionary container: {detail}", self.code())]
     Container { detail: String },
     /// A file the dictionary is made of is not in the container.
+    #[error("{}: the dictionary has no {name:?}", self.code())]
     MissingFile { name: String },
     /// lindera rejected one of the files.
+    #[error("{}: {file:?} is not a usable dictionary component: {detail}", self.code())]
     Component { file: String, detail: String },
     /// Segmentation itself failed.
+    #[error("{}: could not segment: {detail}", self.code())]
     Tokenize { detail: String },
 }
 
@@ -155,23 +168,30 @@ impl SegmenterError {
     }
 }
 
-impl std::fmt::Display for SegmenterError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: ", self.code())?;
-        match self {
-            Self::Container { detail } => write!(f, "dictionary container: {detail}"),
-            Self::MissingFile { name } => {
-                write!(f, "the dictionary has no {name:?}")
-            }
-            Self::Component { file, detail } => {
-                write!(f, "{file:?} is not a usable dictionary component: {detail}")
-            }
-            Self::Tokenize { detail } => write!(f, "could not segment: {detail}"),
-        }
+/// The label used when `PrefixDictionary::load`'s message names no single file.
+const PREFIX_DICTIONARY: &str = "prefix dictionary";
+
+/// Map `PrefixDictionary::load`'s error to the file it is actually about.
+///
+/// The constructor checks `dict.trie`'s header and `dict.valsidx`'s record
+/// width; `dict.vals`, `dict.wordsidx` and `dict.words` are stored without
+/// inspection. Its messages name the file (`"dict.valsidx length …"`), so that
+/// is what decides the attribution — the old code passed `TRIE` for all five and
+/// blamed the trie for a broken index.
+fn prefix_component<E: std::fmt::Display>(error: E) -> SegmenterError {
+    let detail = error.to_string();
+    let file = if detail.contains(VALS_IDX) {
+        VALS_IDX
+    } else if detail.contains(TRIE) {
+        TRIE
+    } else {
+        PREFIX_DICTIONARY
+    };
+    SegmenterError::Component {
+        file: file.to_string(),
+        detail,
     }
 }
-
-impl std::error::Error for SegmenterError {}
 
 /// Map a component loader's error to [`SegmenterError::Component`], naming the
 /// file whose bytes were rejected.
@@ -220,14 +240,20 @@ impl SegmenterJa {
     pub fn from_container(container: &[u8]) -> Result<Self, SegmenterError> {
         let mut files = unpack(container)?;
 
-        let prefix_dictionary = PrefixDictionary::load(
-            take(&mut files, TRIE)?,
-            take(&mut files, VALS_IDX)?,
-            take(&mut files, VALS)?,
-            take(&mut files, WORDS_IDX)?,
-            take(&mut files, WORDS)?,
-        )
-        .map_err(component(TRIE))?;
+        let trie = take(&mut files, TRIE)?;
+        let vals_idx = take(&mut files, VALS_IDX)?;
+        let vals = take(&mut files, VALS)?;
+        let words_idx = take(&mut files, WORDS_IDX)?;
+        let words = take(&mut files, WORDS)?;
+
+        // `PrefixDictionary::load` is the only constructor this crate exposes,
+        // and it takes all five files at once. It validates the trie's header
+        // and the index file's record size but names neither in its error type —
+        // only in its message — so a load failure is attributed by reading the
+        // file name back out of that message. A message about neither (a future
+        // lindera wording) names the group instead of guessing a file.
+        let prefix_dictionary = PrefixDictionary::load(trie, vals_idx, vals, words_idx, words)
+            .map_err(prefix_component)?;
 
         let connection_cost_matrix =
             ConnectionCostMatrix::load(take(&mut files, MATRIX)?).map_err(component(MATRIX))?;
@@ -278,6 +304,8 @@ impl SegmenterJa {
                     // dictionary has no value for; see `absent_field`.
                     .filter(|reading| *reading != self.absent_field)
                     .map(str::to_string),
+                byte_start: token.byte_start,
+                byte_end: token.byte_end,
             })
             .collect())
     }
@@ -321,21 +349,46 @@ impl SegmenterJa {
     /// The pieces concatenate to exactly what [`SegmenterJa::read_as_katakana`]
     /// returns — same tokens, same `read_one_token` — but a caller that wants to
     /// know which reading came from which word (word-level highlighting) gets
-    /// the split here, plus where each token sat in the text: surfaces are
-    /// contiguous, so a character count up to the token is its position.
+    /// the split here, plus where each token sat in the text: lindera's byte
+    /// offsets, mapped to character counts, so whitespace the tokenizer dropped
+    /// does not shift the pieces after it.
     pub fn read_as_katakana_pieces(&self, text: &str) -> Result<Vec<KanaPiece>, SegmenterError> {
         let tokens = self.tokenize(text)?;
         let mut pieces = Vec::with_capacity(tokens.len());
-        let mut at = 0usize;
+        // lindera reports byte offsets and its surfaces are not contiguous:
+        // ASCII whitespace is dropped before tokenization and never appears as
+        // a token, so `at += surface.chars().count()` drifted by one character
+        // for every space, tab or newline before a token. Walk the input once
+        // instead, advancing a character cursor over the gaps.
+        let mut char_at = 0usize;
+        let mut byte_at = 0usize;
         for token in tokens {
-            let start = at;
-            let surface_len = token.surface.chars().count();
-            at += surface_len;
+            let gap =
+                text.get(byte_at..token.byte_start)
+                    .ok_or_else(|| SegmenterError::Tokenize {
+                        detail: format!(
+                            "token byte range {}..{} is not a slice of the input",
+                            byte_at, token.byte_start
+                        ),
+                    })?;
+            let surface = text.get(token.byte_start..token.byte_end).ok_or_else(|| {
+                SegmenterError::Tokenize {
+                    detail: format!(
+                        "token byte range {}..{} is not a slice of the input",
+                        token.byte_start, token.byte_end
+                    ),
+                }
+            })?;
+
+            char_at += gap.chars().count();
+            let surface_len = surface.chars().count();
             pieces.push(KanaPiece {
-                start,
+                start: char_at,
                 surface_len,
                 reading: read_one_token(&token),
             });
+            char_at += surface_len;
+            byte_at = token.byte_end;
         }
         Ok(pieces)
     }
@@ -470,6 +523,77 @@ mod tests {
                 .expect("writes the entry");
         }
         builder.into_inner().expect("finishes the archive")
+    }
+
+    /// A tar archive holding `files`' bytes as they are.
+    fn container_with(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, bytes) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_size(bytes.len() as u64);
+            builder
+                .append_data(&mut header, name, bytes.as_slice())
+                .expect("writes the entry");
+        }
+        builder.into_inner().expect("finishes the archive")
+    }
+
+    /// The nine components, with `trie` and `vals_idx` supplied and the rest
+    /// empty. A prefix-load failure happens before the other components are read,
+    /// which is what lets these tests use zero-length placeholders.
+    fn prefix_container(trie: Vec<u8>, vals_idx: Vec<u8>) -> Vec<u8> {
+        container_with(&[
+            (TRIE, trie),
+            (VALS_IDX, vals_idx),
+            (VALS, Vec::new()),
+            (WORDS_IDX, Vec::new()),
+            (WORDS, Vec::new()),
+            (CHAR_DEF, Vec::new()),
+            (UNK, Vec::new()),
+            (MATRIX, Vec::new()),
+            (METADATA, Vec::new()),
+        ])
+    }
+
+    #[test]
+    fn a_broken_trie_is_attributed_to_the_trie() {
+        let error = SegmenterJa::from_container(&prefix_container(vec![0; 4], Vec::new()))
+            .err()
+            .expect("four bytes is not a trie header");
+
+        match error {
+            SegmenterError::Component { file, detail } => {
+                assert_eq!(file, TRIE);
+                assert!(detail.contains(TRIE), "{detail}");
+            }
+            other => panic!("expected a component error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_broken_index_is_attributed_to_the_index_not_the_trie() {
+        // A valid empty trie, and an index whose length is not a whole number of
+        // `u32` records. `PrefixDictionary::load` rejects the latter, and the
+        // error must name `dict.valsidx`: attributing it to `dict.trie` was the
+        // bug this test pins.
+        let (trie, mut vals_idx) =
+            PrefixDictionary::serialize_trie(&std::collections::BTreeMap::new())
+                .expect("an empty trie serializes");
+        vals_idx.push(0);
+
+        let error = SegmenterJa::from_container(&prefix_container(trie, vals_idx))
+            .err()
+            .expect("five bytes is not a whole number of u32 records");
+
+        match error {
+            SegmenterError::Component { file, detail } => {
+                assert_eq!(file, VALS_IDX);
+                assert!(detail.contains(VALS_IDX), "{detail}");
+            }
+            other => panic!("expected a component error, got {other:?}"),
+        }
     }
 
     /// A tar header alone: a declared size with no bytes behind it, which is

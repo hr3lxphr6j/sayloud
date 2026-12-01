@@ -377,7 +377,10 @@ mod tests {
     use super::*;
 
     fn utf16(text: &str, char_index: usize) -> u32 {
-        text.chars().take(char_index).map(|ch| ch.len_utf16() as u32).sum()
+        text.chars()
+            .take(char_index)
+            .map(|ch| ch.len_utf16() as u32)
+            .sum()
     }
 
     #[test]

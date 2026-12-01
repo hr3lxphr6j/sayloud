@@ -81,6 +81,48 @@ describe('isOffscreenCommand', () => {
       })
     ).toBe(true);
   });
+
+  it('accepts the configs the service worker actually sends', () => {
+    // The shape that comes out of `storage` is the shape that is checked here;
+    // a config the panel could have saved is one this document can synthesize
+    // with.
+    expect(
+      isOffscreenCommand({
+        type: 'synthesize',
+        id: 'a',
+        text: 'hi',
+        voiceId: 'longxiaochun',
+        lang: 'zh-CN',
+        config: { provider: 'dashscope', apiKey: 'sk-x', model: 'cosyvoice-v3' },
+      })
+    ).toBe(true);
+    expect(isOffscreenCommand({ type: 'prefetch', items: [], config: { provider: 'local' } })).toBe(
+      true
+    );
+  });
+
+  it.each([
+    ['a config that is not an object', 'browser'],
+    ['a config with no provider', {}],
+    ['a config naming a provider this build does not have', { provider: 'speechify' }],
+    [
+      'a provider missing a required field',
+      // Azure needs a subscription key and a region; synthesising with this
+      // would fail one await later, in the document instead of on the way in.
+      { provider: 'azure', subscriptionKey: 'k' },
+    ],
+  ])('refuses a synthesize carrying %s', (_label, config) => {
+    expect(
+      isOffscreenCommand({
+        type: 'synthesize',
+        id: 'a',
+        text: 'hi',
+        voiceId: 'v',
+        lang: 'en',
+        config,
+      })
+    ).toBe(false);
+  });
 });
 
 describe('isOffscreenEvent', () => {
@@ -111,6 +153,17 @@ describe('isOffscreenEvent', () => {
 
   it('rejects a command, so the two channels cannot be confused', () => {
     expect(isOffscreenEvent({ type: 'play', id: 'a', startTimeMs: 0 })).toBe(false);
+  });
+
+  it('refuses an error code the panel would have no sentence for', () => {
+    // The codes travel with the message; the two that can only happen in this
+    // document are part of the vocabulary, anything else is not.
+    expect(
+      isOffscreenEvent({ type: 'error', id: 'a', code: 'audio-error', message: 'cannot decode' })
+    ).toBe(true);
+    expect(
+      isOffscreenEvent({ type: 'error', id: 'a', code: 'invalid-api-key', message: 'nope' })
+    ).toBe(false);
   });
 });
 

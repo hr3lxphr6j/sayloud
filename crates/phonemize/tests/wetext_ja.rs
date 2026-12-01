@@ -21,7 +21,7 @@ use phonemize::dictionary::{
     DictionaryRegistry, UNIDIC_JA, WETEXT_JA_TN_TAGGER, WETEXT_JA_TN_VERBALIZER,
     WETEXT_TN_FULL_TO_HALF,
 };
-use phonemize::tn::wetext::Normalizer;
+use phonemize::tn::Normalizer;
 
 use common::{
     japanese_options, japanese_phonemizer, japanese_tn, wetext_compressed, WETEXT_JA_NAMES,

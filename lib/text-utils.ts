@@ -1,8 +1,29 @@
+/**
+ * One `Intl.Segmenter` per (granularity, language).
+ *
+ * Constructing one compiles a boundary table, and sentence splitting happens
+ * once per paragraph — and once more in the language check — so a long
+ * document built a segmenter per block. A tag the platform rejects is not
+ * cached: the constructor throws a `RangeError`, and it must keep doing so on
+ * every call rather than turning into a silent default-locale split.
+ */
+const SEGMENTERS = new Map<string, Intl.Segmenter>();
+
+function segmenterFor(lang: string, granularity: 'sentence'): Intl.Segmenter {
+  const key = `${granularity}\u0000${lang}`;
+  const cached = SEGMENTERS.get(key);
+  if (cached) return cached;
+
+  const created = new Intl.Segmenter(lang, { granularity });
+  SEGMENTERS.set(key, created);
+  return created;
+}
+
 /** True when `Intl.Segmenter` accepts the tag, so callers can fall back safely. */
 export function isSupportedLang(lang: string): boolean {
   if (!lang) return false;
   try {
-    new Intl.Segmenter(lang, { granularity: 'sentence' });
+    segmenterFor(lang, 'sentence');
     return true;
   } catch {
     return false;
@@ -389,7 +410,7 @@ export function segmentSentences(text: string, lang: string): Segment[] {
   const prepared = prepareLineBreaks(
     prepareSpecialNumbers(prepareCleanText(identityPrepared(text)))
   );
-  const seg = new Intl.Segmenter(lang, { granularity: 'sentence' });
+  const seg = segmenterFor(lang, 'sentence');
   const segments: Segment[] = [];
 
   for (const part of seg.segment(prepared.text)) {

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Block } from '~/lib/extractor';
 import { extractBlocks } from '~/lib/extractor';
 import { buildReadingDoc, detectDocumentLang, toEngineSentences } from '~/lib/reading-doc';
@@ -56,6 +56,20 @@ describe('reading-doc', () => {
     expect(doc.rangeForSentence(1)?.toString()).toBe('Goodbye now.');
     expect(doc.rangeForSentence(2)?.toString()).toBe('Second block here.');
     expect(doc.rangeForSentence(99)).toBeNull();
+  });
+
+  it('builds one Segmenter for the whole document', () => {
+    // One per block would compile the boundary table once per paragraph; the
+    // language check and every block share the same cached instance.
+    const spy = vi.spyOn(Intl, 'Segmenter');
+    const blocks = Array.from({ length: 20 }, (_, i) =>
+      pdfBlock(`Paragraph ${i}. Second sentence.`)
+    );
+
+    buildReadingDoc(blocks, 'en-CA');
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
   });
 
   it('maps sentence-relative word offsets to a DOM range', () => {

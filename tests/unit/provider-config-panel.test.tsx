@@ -435,6 +435,64 @@ describe('ProviderConfigPanel', () => {
   });
 });
 
+describe('deleting while a save is still waiting', () => {
+  it('does not let a save that was waiting for host access write the key back', async () => {
+    const store = new ConfigStore(memoryArea());
+    await store.saveConfig(VOLCENGINE);
+
+    // Volcengine is the one provider whose save checks for a host grant. The
+    // check is held open so the delete can happen between the check and the
+    // write — the real race, where Chrome's `contains` answers after the
+    // click that removed the key.
+    let releaseAccess!: (granted: boolean) => void;
+    const contains = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          releaseAccess = resolve;
+        })
+    );
+    const onChanged = await renderPanel(store, {
+      permissions: { request: vi.fn(async () => true), contains },
+    });
+
+    open('volcengine');
+    fireEvent.input(apiKeyField(), { target: { value: 'volc-new' } });
+    leave(apiKeyField());
+    await waitFor(() => expect(contains).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete saved key' }));
+    // The delete is behind the save in the form's write queue, so it only runs
+    // once the access check has answered. Releasing it lets both settle.
+    releaseAccess(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(await store.getSavedConfigs()).toEqual({});
+    // It was never the active provider, so there was no active config to
+    // switch away from — the important half is that the key is gone.
+    expect(await store.getConfig()).toBeNull();
+    expect(onChanged).toHaveBeenCalled();
+  });
+
+  it('saves a new key typed after a delete', async () => {
+    const store = new ConfigStore(memoryArea());
+    await store.saveConfig(DASHSCOPE);
+    await renderPanel(store);
+
+    open('dashscope');
+    fireEvent.click(screen.getByRole('button', { name: 'Delete saved key' }));
+    await waitFor(() => expect(apiKeyField().value).toBe(''));
+
+    // The delete guard belongs to the config that was removed, not to the form
+    // forever: typing again is a new config, and it has to be savable.
+    fireEvent.input(apiKeyField(), { target: { value: 'sk-again' } });
+    leave(apiKeyField());
+
+    await waitFor(async () =>
+      expect((await store.getSavedConfigs()).dashscope).toMatchObject({ apiKey: 'sk-again' })
+    );
+  });
+});
+
 describe('the provider list', () => {
   it('lists every provider as a row, in the schema order', async () => {
     await renderPanel(new ConfigStore(memoryArea()));

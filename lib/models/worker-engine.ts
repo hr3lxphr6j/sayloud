@@ -197,8 +197,20 @@ class WorkerClient<Request, Reply extends { readonly id: number }> {
     this.torn = true;
     this.failure = error;
     this.detach();
-    this.worker.terminate();
-    this.failAll(error);
+    try {
+      this.worker.terminate();
+    } catch (cause) {
+      // A worker that cannot be terminated is worth a line in the console, but
+      // not worth leaving every caller waiting: the requests it was going to
+      // answer are already dead, and a teardown that stopped here would fail
+      // the engine above it for a reason it cannot act on.
+      console.error('[SayLoud] cannot terminate a worker', cause);
+    } finally {
+      // Whatever `terminate` does, nobody waits for a worker that is going
+      // away: skipping this on a throw would leave every in-flight caller
+      // pending forever, which is the failure this method exists to prevent.
+      this.failAll(error);
+    }
   }
 
   dispose(): void {
@@ -397,10 +409,19 @@ export class WorkerLocalEngine implements OnDeviceEngine {
     if (this.disposed) return;
     this.disposed = true;
     this.prepared.clear();
-    this.kokoro.post({ type: 'dispose' });
-    this.phonemizer.post({ type: 'dispose' });
-    this.kokoro.dispose();
-    this.phonemizer.dispose();
+    // `terminate` is the teardown, and it is the whole of it: a worker is given
+    // no chance to finish what it is doing, so a `dispose` message posted first
+    // would be discarded with the rest of its queue. Posting one anyway made
+    // the two lines look like an orderly shutdown while the only thing that
+    // ever happened was the `terminate`.
+    //
+    // The two are independent, and one worker failing to go down must not leave
+    // the other running with its requests still waiting.
+    try {
+      this.kokoro.dispose();
+    } finally {
+      this.phonemizer.dispose();
+    }
   }
 
   /** The model's session, built once. */

@@ -46,10 +46,40 @@ export interface DeviceState {
 }
 
 /**
+ * One probe per manager.
+ *
+ * The promise is cached rather than its result so two callers that ask while
+ * the first probe is in flight share the adapter request instead of queueing
+ * another. Keyed by the manager object, which the panel builds once.
+ */
+const probes = new WeakMap<ModelAdmin, Promise<DeviceProbe>>();
+
+function probeOnce(models: ModelAdmin): Promise<DeviceProbe> {
+  const cached = probes.get(models);
+  if (cached !== undefined) return cached;
+
+  let pending: Promise<DeviceProbe>;
+  try {
+    pending = models.probe();
+  } catch (error) {
+    // A probe that throws synchronously is a rejection like any other.
+    pending = Promise.reject(error);
+  }
+  const tracked = pending.catch((error: unknown) => {
+    // A failed probe is not an answer; the next preference may ask again.
+    probes.delete(models);
+    throw error;
+  });
+  probes.set(models, tracked);
+  return tracked;
+}
+
+/**
  * Probe the machine once, and resolve the preference against it.
  *
- * Probing is cheap but not free — it asks the GPU for an adapter — so it runs
- * once per preference rather than on every render.
+ * Probing asks the GPU for an adapter, which is not free, so the answer is
+ * cached per manager: changing the preference (or re-rendering) only re-resolves
+ * it, it does not measure the machine again.
  */
 export function useDevice(
   models: ModelAdmin | undefined,
@@ -64,8 +94,7 @@ export function useDevice(
     }
 
     let active = true;
-    models
-      .probe()
+    probeOnce(models)
       .then((probe) => {
         if (!active) return;
         setState({ probe, device: deviceFor(preference, probe) });

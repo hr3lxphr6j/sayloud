@@ -18,3 +18,20 @@ resolver = "2"
 opt-level = "z"
 lto = true
 codegen-units = 1
+# The wasm target has no unwinder to begin with, so this is a promise the
+# native release build keeps as well (and one `cargo test --release` ignores for
+# the test profile). `strip` removes the debug sections wasm-bindgen would
+# otherwise carry into the module before `wasm-opt` sees it.
+panic = "abort"
+strip = true
+
+# Lints every crate in the workspace inherits through `[lints] workspace = true`.
+# Kept to lints the crate already satisfies: a lint here is a rule, not a TODO.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_lifetimes = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

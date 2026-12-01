@@ -105,6 +105,46 @@ describe('isPhonemizeWorkerReply', () => {
     expect(isPhonemizeWorkerReply({ type: 'error', id: 1, message: 'boom' })).toBe(false);
     expect(isPhonemizeWorkerReply({ type: 'ready' })).toBe(false);
   });
+
+  it('refuses spans the coordinator would shift onto sentence offsets', () => {
+    const span = { charStart: 0, charEnd: 2, phonemeStart: 0, phonemeEnd: 1 };
+    expect(
+      isPhonemizeWorkerReply({ type: 'phonemized', id: 1, phonemes: 'a', spans: [span] })
+    ).toBe(true);
+    expect(isPhonemizeWorkerReply({ type: 'phonemized', id: 1, phonemes: 'a', spans: [] })).toBe(
+      true
+    );
+    expect(isPhonemizeWorkerReply({ type: 'phonemized', id: 1, phonemes: 'a', spans: 'no' })).toBe(
+      false
+    );
+    expect(
+      isPhonemizeWorkerReply({
+        type: 'phonemized',
+        id: 1,
+        phonemes: 'a',
+        spans: [{ charStart: 0, charEnd: 2 }],
+      })
+    ).toBe(false);
+    expect(
+      isPhonemizeWorkerReply({
+        type: 'phonemized',
+        id: 1,
+        phonemes: 'a',
+        spans: [{ ...span, phonemeEnd: Number.POSITIVE_INFINITY }],
+      })
+    ).toBe(false);
+  });
+
+  it('refuses an error code this build would have no sentence for', () => {
+    // The code is what the engine switches on: one it does not know would be
+    // reported as a message with no explanation.
+    expect(
+      isPhonemizeWorkerReply({ type: 'error', id: 1, code: 'unsupported-language', message: 'no' })
+    ).toBe(false);
+    expect(
+      isPhonemizeWorkerReply({ type: 'error', id: 1, code: 'voice-mismatch', message: 'no' })
+    ).toBe(true);
+  });
 });
 
 /**

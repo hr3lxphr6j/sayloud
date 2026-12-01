@@ -310,3 +310,131 @@ describe('downloadFiles', () => {
     expect(isCancellation(new Error('nope'))).toBe(false);
   });
 });
+
+/** One planned file at `path`, so a content check can be aimed at it. */
+function planFor(path: string, bytes = 16): readonly PlannedFile[] {
+  return [
+    {
+      path,
+      url: `https://source.test/${path}`,
+      key: `key:${path}`,
+      cache: TRANSFORMERS_CACHE,
+      bytes,
+    },
+  ];
+}
+
+describe('download content checks', () => {
+  /** The bytes of `text`, as the fake route wants them. */
+  const ascii = (text: string): Uint8Array<ArrayBuffer> =>
+    new TextEncoder().encode(text) as Uint8Array<ArrayBuffer>;
+
+  it('refuses an HTML answer even when the status is 200', async () => {
+    // A captive portal or a hijacking mirror: the extension must not cache the
+    // page as a 300 MB model and then fail at load time with nothing to point at.
+    const caches = new FakeCaches();
+
+    const error = await downloadFiles(planFor('onnx/model.onnx'), {
+      fetch: fakeFetch({
+        'https://source.test/onnx/model.onnx': {
+          bytes: ascii('<html>blocked</html>'),
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        },
+      }),
+      cacheStorage: caches,
+    }).catch((thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(DownloadError);
+    expect((error as DownloadError).reason).toBe('content');
+    expect(caches.bucket(TRANSFORMERS_CACHE).entries.size).toBe(0);
+  });
+
+  it('refuses a JSON file that does not parse, and writes nothing', async () => {
+    const caches = new FakeCaches();
+
+    const error = await downloadFiles(planFor('config.json'), {
+      fetch: fakeFetch({
+        'https://source.test/config.json': {
+          bytes: ascii('{"model_type": '),
+          headers: { 'Content-Type': 'application/json' },
+        },
+      }),
+      cacheStorage: caches,
+    }).catch((thrown: unknown) => thrown);
+
+    expect((error as DownloadError).reason).toBe('content');
+    expect(caches.bucket(TRANSFORMERS_CACHE).entries.size).toBe(0);
+  });
+
+  it('accepts a JSON file that parses', async () => {
+    const caches = new FakeCaches();
+
+    await downloadFiles(planFor('config.json'), {
+      fetch: fakeFetch({
+        'https://source.test/config.json': {
+          bytes: ascii('{"model_type":"kokoro"}'),
+          headers: { 'Content-Type': 'application/json' },
+        },
+      }),
+      cacheStorage: caches,
+    });
+
+    expect(caches.bucket(TRANSFORMERS_CACHE).has('key:config.json')).toBe(true);
+  });
+
+  it('refuses a body shorter than its Content-Length, and keeps nothing', async () => {
+    // A truncated transfer often ends with a clean stream close; only the
+    // declared length can tell that apart from a complete file.
+    const caches = new FakeCaches();
+
+    const error = await downloadFiles(planFor('onnx/model.onnx'), {
+      fetch: fakeFetch({
+        'https://source.test/onnx/model.onnx': {
+          bytes: ascii('ONNX'),
+          headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '10' },
+        },
+      }),
+      cacheStorage: caches,
+    }).catch((thrown: unknown) => thrown);
+
+    expect((error as DownloadError).reason).toBe('content');
+    expect((error as DownloadError).message).toContain('Content-Length');
+    expect(caches.bucket(TRANSFORMERS_CACHE).entries.size).toBe(0);
+  });
+
+  it('refuses an ONNX file whose first non-space byte is a `<`', async () => {
+    // Protobuf has no magic number, so this is the cheap HTML smell test: a
+    // real ONNX file starts with a protobuf tag byte, never with markup.
+    const caches = new FakeCaches();
+
+    const error = await downloadFiles(planFor('onnx/model.onnx'), {
+      fetch: fakeFetch({
+        'https://source.test/onnx/model.onnx': {
+          bytes: ascii('  \n<html><body>error</body></html>'),
+          headers: { 'Content-Type': 'application/octet-stream' },
+        },
+      }),
+      cacheStorage: caches,
+    }).catch((thrown: unknown) => thrown);
+
+    expect((error as DownloadError).reason).toBe('content');
+    expect(caches.bucket(TRANSFORMERS_CACHE).entries.size).toBe(0);
+  });
+
+  it('accepts an ONNX file that starts like protobuf', async () => {
+    const caches = new FakeCaches();
+    const bytes = new Uint8Array([0x08, 0x07, 0x12, 0x08]) as Uint8Array<ArrayBuffer>;
+
+    await downloadFiles(planFor('onnx/model.onnx'), {
+      fetch: fakeFetch({
+        'https://source.test/onnx/model.onnx': {
+          bytes,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        },
+      }),
+      cacheStorage: caches,
+    });
+
+    expect(caches.bucket(TRANSFORMERS_CACHE).entries.get('key:onnx/model.onnx')).toEqual(bytes);
+  });
+});

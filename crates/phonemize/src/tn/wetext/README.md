@@ -58,6 +58,10 @@ All decompression and parsing happens during `prepare`, once per worker. Each se
 
 - **Contraction matching uses one `AhoCorasick` automaton** (modification 9 in `NOTICE`), the same kind of engine as the Python reference's `TextSearch`. It builds in 0.73 ms / 89 KB, during `prepare`. See `contractions.rs` for the matching rule (leftmost, then longest, among accepted matches) and where it deliberately differs from upstream.
 
+- **The contraction tables are not kept after the automaton is built** (modification 14 in `NOTICE`). Their only reader is the build; the maps are locals in `Tables::new` now, so their heap is released instead of living in `LazyLock` statics for the worker's lifetime.
+
+- **The module is crate-private and exports only what this crate uses** (modification 15 in `NOTICE`). This is what lets `dead_code` see the unused re-exports and FST names; the ITN/post-processor branches stay because the vendored normalizer still names them.
+
 ## Path Selection
 
 The one-best path comes from this copy's own Bellman-Ford relaxation over the composed FST (modification 6 in `NOTICE`), not from `rustfst::shortest_path`. `shortest_path` picks its queue discipline from the FST's structure and ignores weight signs, so on these grammars, which rank readings with negative weights (`pynutil.add_weight(..., -0.0001)`), it can return a path that is not the cheapest. `push_weights` does not help: it changes the total weight, not which reading wins.

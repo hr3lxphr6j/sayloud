@@ -42,7 +42,9 @@ export function detectDocumentLang(doc: Document = document): string {
 }
 
 export function buildReadingDoc(blocks: Block[], lang = detectDocumentLang()): ReadingDoc {
-  // A tag `Intl.Segmenter` rejects would throw on every block, so normalise once.
+  // A tag `Intl.Segmenter` rejects would throw on every block, so normalise
+  // once. The segmenter itself is shared by every block of this document (and
+  // every document) through the cache in `text-utils`.
   const usableLang = isSupportedLang(lang) ? lang : 'en';
 
   const sentences: ReadingSentence[] = [];

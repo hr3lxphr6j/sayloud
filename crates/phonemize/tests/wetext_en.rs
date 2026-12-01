@@ -22,7 +22,7 @@ use phonemize::dictionary::{
     DictionaryRegistry, WETEXT_EN_TN_TAGGER, WETEXT_EN_TN_VERBALIZER, WETEXT_TN_FULL_TO_HALF,
 };
 use phonemize::tn;
-use phonemize::tn::wetext::Normalizer;
+use phonemize::tn::Normalizer;
 use phonemize::Phonemizer;
 
 use common::{
@@ -125,6 +125,29 @@ fn reads_abbreviations_that_have_no_digit_in_them() {
 }
 
 // ------------------------------------------------------ what the engine adds
+
+/// **Apostrophe-less keys follow upstream's apostrophe guard, and that is the
+/// decision rather than an oversight.**
+///
+/// `fix_contractions` has a fast path for `gonna`, `wanna` and the month
+/// abbreviations (`needs_expansion`), but `Normalizer::run` only calls it when
+/// `has_apostrophe` is true — exactly what Python `wetext` 0.1.8 does in
+/// `utils.py` (`if config.fix_contractions and "'" in text`). So a sentence with
+/// no apostrophe is not rewritten, and the reading is still right: the CMU
+/// dictionary has `gonna`, and the grammar reads `Jan.` as January.
+///
+/// The second half is the reason this is a guard and not a table: the same key
+/// *does* expand when the sentence has an apostrophe somewhere, which is what
+/// `contractions.fix` would do if it were called unconditionally.
+#[test]
+fn apostrophe_less_keys_follow_upstreams_apostrophe_guard() {
+    assert_eq!(read("I am gonna go").as_deref(), Some("I am gonna go"));
+    assert_eq!(
+        read("Do you wanna dance?").as_deref(),
+        Some("Do you wanna dance?")
+    );
+    assert_eq!(read("I'm gonna go").as_deref(), Some("I am going to go"));
+}
 
 /// A contraction is expanded, `’` and `'` alike.
 ///

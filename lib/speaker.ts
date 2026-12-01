@@ -1,4 +1,6 @@
-import { SpeakerEmitter } from './speaker-emitter';
+import { SpeakerEmitter, type SpeakerEvents, type WordSpan } from './speaker-emitter';
+
+export type { SpeakerEvents, WordSpan } from './speaker-emitter';
 
 /** Structural view of the parts of `chrome.tts` this module uses. */
 export interface TtsEventLike {
@@ -51,21 +53,6 @@ export interface SpeakRequest {
 export interface PrefetchRequest {
   text: string;
   voice?: string;
-}
-
-/** Word span in sentence-relative character offsets. */
-export interface WordSpan {
-  charStart: number;
-  charEnd: number;
-}
-
-export interface SpeakerEvents {
-  start: undefined;
-  word: WordSpan;
-  end: undefined;
-  error: string;
-  /** Emitted when playback is paused, with the current position in milliseconds. */
-  paused: number;
 }
 
 export interface Speaker {

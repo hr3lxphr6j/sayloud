@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanPdfText, segmentSentences } from '~/lib/text-utils';
+
+/** Restore the real `Intl.Segmenter` after a test counted constructions. */
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 /** The sentences `text` splits into, as source slices. */
 function sentencesOf(text: string, lang = 'en'): string[] {
@@ -17,6 +22,29 @@ describe('text-utils', () => {
   it('segments Chinese sentences', () => {
     const sents = segmentSentences('你好。再见。', 'zh');
     expect(sents).toHaveLength(2);
+  });
+
+  describe('segmenter reuse', () => {
+    it('builds one Segmenter per language and reuses it', () => {
+      // Each `Intl.Segmenter` compiles a boundary table; one per sentence was a
+      // per-block cost on a long document, and none of that state depends on
+      // the text.
+      const spy = vi.spyOn(Intl, 'Segmenter');
+
+      segmentSentences('One. Two.', 'en-NZ');
+      segmentSentences('Three. Four.', 'en-NZ');
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      segmentSentences('Un. Deux.', 'fr-CA');
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not cache a language tag the platform rejects', () => {
+      // The old behaviour is part of the contract: an invalid tag throws a
+      // RangeError rather than silently segmenting as the default locale.
+      expect(() => segmentSentences('One. Two.', 'not a tag')).toThrow(RangeError);
+      expect(() => segmentSentences('One. Two.', 'not a tag')).toThrow(RangeError);
+    });
   });
 
   describe('soft line wraps', () => {

@@ -47,7 +47,12 @@ function tierRoutes(
   host: ConcreteModelHost = 'huggingface'
 ): Record<string, FakeRoute> {
   const routes: Record<string, FakeRoute> = {};
-  for (const file of tier.files) routes[modelUrl(file, host)] = { bytes: bytesOf(8) };
+  for (const file of tier.files) {
+    // The downloader checks that a `.json` file parses, so the fake has to
+    // serve JSON there rather than a token body. Weights only need to not look
+    // like a page.
+    routes[modelUrl(file, host)] = file.endsWith('.json') ? { json: {} } : { bytes: bytesOf(8) };
+  }
   return routes;
 }
 
@@ -433,11 +438,30 @@ describe('voices', () => {
 
   it('does nothing for an empty voice list', async () => {
     const fetch = fakeFetch({});
-    const { store } = makeStore(fetch);
+    const { store, fake } = makeStore(fetch);
     await store.setSource({ host: 'huggingface' });
 
     expect(await store.downloadAllVoices(KOKORO_82M, [])).toEqual({ downloaded: [], failed: [] });
     expect(fetch.calls).toEqual([]);
+    // Nothing was fetched from that host, so it must not become the remembered
+    // "last good" source: an empty bulk download would otherwise pin the next
+    // `auto` download to a host that never answered.
+    expect(fake.data.has(MODEL_HOST_LAST_GOOD_KEY)).toBe(false);
+  });
+
+  it('does not remember a host when every voice of a bulk download failed', async () => {
+    const fetch = fakeFetch({
+      [voiceUrl('af_heart')]: { status: 403 },
+      [voiceUrl('af_bella')]: { status: 403 },
+    });
+    const { store, fake } = makeStore(fetch);
+    await store.setSource({ host: 'modelscope' });
+
+    const report = await store.downloadAllVoices(KOKORO_82M, ['af_heart', 'af_bella']);
+
+    expect(report.downloaded).toEqual([]);
+    expect(report.failed).toHaveLength(2);
+    expect(fake.data.has(MODEL_HOST_LAST_GOOD_KEY)).toBe(false);
   });
 
   it('deletes this model voices and leaves anything else in the bucket', async () => {

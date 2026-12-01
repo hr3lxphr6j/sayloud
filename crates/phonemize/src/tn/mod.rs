@@ -1,7 +1,7 @@
 //! Text normalization: text in, text out.
 //!
 //! The first stage of the pipeline, and the only one that is not per language: the
-//! numeral step is the vendored WeText engine ([`wetext`]) for every language.
+//! numeral step is the vendored WeText engine (`wetext`) for every language.
 //! **It is the only reader there is** — the hand-written readers that used to stand
 //! in for a caller that never called `prepare` are gone, all three of them, so a
 //! numeral the engine did not read is a sentence this stage declines ([`NoReader`])
@@ -14,7 +14,7 @@
 
 pub mod engine;
 pub mod gate;
-pub mod wetext;
+pub(crate) mod wetext;
 
 pub use engine::{chinese, english, japanese};
 pub use gate::needs_normalization;
@@ -77,24 +77,14 @@ enum Gate {
 ///   is how a caller hears about it;
 /// - [`NoReader::Failed`] is the engine that *was* built giving up on this
 ///   sentence. Nothing a caller can do, and the cause travels with it.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum NoReader {
     /// No engine was built: `prepare` was not called, or its assets did not arrive.
+    #[error("no WeText engine was built for this language, so its numerals cannot be read")]
     NoEngine,
     /// The engine was built and failed on this sentence.
-    Failed(WeTextError),
-}
-
-impl std::fmt::Display for NoReader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoEngine => write!(
-                f,
-                "no WeText engine was built for this language, so its numerals cannot be read"
-            ),
-            Self::Failed(error) => write!(f, "the WeText engine failed on this sentence: {error}"),
-        }
-    }
+    #[error("the WeText engine failed on this sentence: {0}")]
+    Failed(#[source] WeTextError),
 }
 
 /// What the numeral step produced.

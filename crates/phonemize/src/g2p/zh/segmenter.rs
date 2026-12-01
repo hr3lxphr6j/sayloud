@@ -45,9 +45,10 @@ use std::io::BufReader;
 use jieba_rs::Jieba;
 
 /// Why Chinese text could not be segmented.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SegmenterZhError {
     /// jieba rejected the word list it was handed.
+    #[error("{}: the word list is not a usable dictionary: {detail}", self.code())]
     Dictionary { detail: String },
     /// The words jieba returned do not cover the text they came from.
     ///
@@ -55,6 +56,7 @@ pub enum SegmenterZhError {
     /// subsequent syllable onto the wrong word, which is audible and silent —
     /// so this is checked on every call rather than trusted. The JavaScript side
     /// makes the same check in `jiebaBoundaries` and throws the same way.
+    #[error("{}: jieba covered {covered}/{expected} characters of {text:?}", self.code())]
     Coverage {
         covered: usize,
         expected: usize,
@@ -72,27 +74,6 @@ impl SegmenterZhError {
         }
     }
 }
-
-impl std::fmt::Display for SegmenterZhError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: ", self.code())?;
-        match self {
-            Self::Dictionary { detail } => {
-                write!(f, "the word list is not a usable dictionary: {detail}")
-            }
-            Self::Coverage {
-                covered,
-                expected,
-                text,
-            } => write!(
-                f,
-                "jieba covered {covered}/{expected} characters of {text:?}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for SegmenterZhError {}
 
 /// Chinese word segmentation, backed by one loaded jieba dictionary.
 pub struct SegmenterZh {
@@ -440,14 +421,20 @@ mod tests {
 
     #[test]
     fn rejects_a_dictionary_that_is_not_a_word_list() {
-        // Not a `word freq tag` list. `jieba-rs` accepts an empty file (there is
-        // nothing to reject), so the input here is one that cannot be parsed —
-        // the frequency field is not a number.
-        let error = SegmenterZhError::Dictionary {
-            detail: "invalid frequency".to_string(),
-        };
+        // Not a `word freq tag` list. This goes through `from_dictionary` — the
+        // path the shipped asset takes — rather than constructing the error by
+        // hand: `jieba-rs` reads the frequency column as a `usize`, so a
+        // non-numeric one is what an unparseable word list looks like.
+        let error = SegmenterZh::from_dictionary(b"\xe4\xbd\xa0\xe5\xa5\xbd not-a-number x\n")
+            .err()
+            .expect("jieba must reject a non-numeric frequency");
+
+        assert!(
+            matches!(error, SegmenterZhError::Dictionary { .. }),
+            "{error:?}"
+        );
         assert_eq!(error.code(), "dictionary-component");
-        assert!(error.to_string().contains("invalid frequency"));
+        assert!(error.to_string().contains("not-a-number"), "{error}");
     }
 
     #[test]

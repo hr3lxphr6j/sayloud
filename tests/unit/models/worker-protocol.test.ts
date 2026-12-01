@@ -72,6 +72,25 @@ describe('isWorkerRequest', () => {
     expect(isWorkerRequest({ ...base, pieces: [{ text: 'a', ipa: 'a' }] })).toBe(true);
   });
 
+  it('refuses spans the engine would do arithmetic on', () => {
+    // The engine maps each span onto audio time, so a missing or non-numeric
+    // offset becomes a `NaN` word timing instead of an error.
+    const base = { type: 'synthesize', id: 1, voiceId: 'af_heart', lang: 'en-US' };
+    const span = { charStart: 0, charEnd: 5, phonemeStart: 0, phonemeEnd: 4 };
+    expect(isWorkerRequest({ ...base, pieces: [{ ipa: 'a', spans: [span] }] })).toBe(true);
+    expect(isWorkerRequest({ ...base, pieces: [{ ipa: 'a', spans: [] }] })).toBe(true);
+    expect(isWorkerRequest({ ...base, pieces: [{ ipa: 'a', spans: {} }] })).toBe(false);
+    expect(
+      isWorkerRequest({ ...base, pieces: [{ ipa: 'a', spans: [{ charStart: 0, charEnd: 5 }] }] })
+    ).toBe(false);
+    expect(
+      isWorkerRequest({
+        ...base,
+        pieces: [{ ipa: 'a', spans: [{ ...span, phonemeEnd: Number.NaN }] }],
+      })
+    ).toBe(false);
+  });
+
   it('refuses a count with nothing to count', () => {
     expect(isWorkerRequest({ type: 'count', id: 1 })).toBe(false);
     expect(isWorkerRequest({ type: 'count', id: 1, phonemes: 7 })).toBe(false);
@@ -113,10 +132,51 @@ describe('isWorkerReply', () => {
     expect(isWorkerReply({ type: 'error', id: 1, code: 'unknown', message: 'boom' })).toBe(true);
   });
 
-  it('refuses a count that is not a number of tokens', () => {
+  it('refuses a reply that is not what the caller reads', () => {
     expect(isWorkerReply({ type: 'counted', id: 1 })).toBe(false);
     expect(isWorkerReply({ type: 'counted', id: 1, tokens: -1 })).toBe(false);
     expect(isWorkerReply({ type: 'counted', id: 1, tokens: '3' })).toBe(false);
+  });
+
+  it('refuses a sample rate that cannot time anything', () => {
+    // The engine divides by this to turn samples into milliseconds, so zero and
+    // a non-number are both unusable — and neither is a rate a real model
+    // reports, so refusing them cannot drop a working sentence.
+    const pcm = new Float32Array(2);
+    expect(isWorkerReply({ type: 'pcm', id: 1, pcm, sampleRate: 0 })).toBe(false);
+    expect(isWorkerReply({ type: 'pcm', id: 1, pcm, sampleRate: -24_000 })).toBe(false);
+    expect(isWorkerReply({ type: 'pcm', id: 1, pcm, sampleRate: Number.NaN })).toBe(false);
+    expect(isWorkerReply({ type: 'pcm', id: 1, pcm, sampleRate: '24000' })).toBe(false);
+  });
+
+  it('refuses timings it would have to do arithmetic on', () => {
+    const pcm = new Float32Array(2);
+    const timing = { charStart: 0, charEnd: 5, startMs: 0, endMs: 120 };
+    expect(isWorkerReply({ type: 'pcm', id: 1, pcm, sampleRate: 24_000, timings: [timing] })).toBe(
+      true
+    );
+    expect(isWorkerReply({ type: 'pcm', id: 1, pcm, sampleRate: 24_000, timings: {} })).toBe(false);
+    expect(
+      isWorkerReply({ type: 'pcm', id: 1, pcm, sampleRate: 24_000, timings: [{ charStart: 0 }] })
+    ).toBe(false);
+    expect(
+      isWorkerReply({
+        type: 'pcm',
+        id: 1,
+        pcm,
+        sampleRate: 24_000,
+        timings: [{ ...timing, endMs: Number.POSITIVE_INFINITY }],
+      })
+    ).toBe(false);
+  });
+
+  it('refuses an error code this build would have no sentence for', () => {
+    expect(isWorkerReply({ type: 'error', id: 1, code: 'invalid-api-key', message: 'no' })).toBe(
+      false
+    );
+    expect(isWorkerReply({ type: 'error', id: 1, code: 'model-load-failed', message: 'no' })).toBe(
+      true
+    );
   });
 
   it('refuses a type this build does not have', () => {

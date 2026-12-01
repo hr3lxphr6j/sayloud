@@ -10,7 +10,7 @@
  * and everything below renders in it.
  */
 import type { ComponentType } from 'preact';
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { CacheUsage } from '~/lib/cache-admin';
 import type { ConfigStore, SavedConfigs, VoiceNames } from '~/lib/config-store';
 import { I18nProvider, type MessageKey, useT, useUiLanguage } from '~/lib/i18n';
@@ -23,6 +23,7 @@ import { ModelsTab } from './ModelsTab';
 import { ReadingTab } from './ReadingTab';
 import { SettingsTab } from './SettingsTab';
 import { ChevronLeft } from './ui/icons';
+import { useTabList } from './ui/tab-list';
 import { type ModelAdmin, type ModelStoreView, useModelStore } from './use-models';
 import { VoicePickerPage } from './VoicePicker';
 
@@ -175,8 +176,19 @@ function SidePanelView({
    */
   const downloads = useModelStore(models);
 
+  /**
+   * Which reload is the current one.
+   *
+   * Every write re-reads the whole store, and two of them can overlap (a save
+   * from a form plus a voice pick, say). The reads inside one reload are not
+   * ordered against another's, so the last promise to settle used to be the
+   * one that decided what was on screen. Only the newest reload may write.
+   */
+  const reloadSequence = useRef(0);
+
   /** Re-read the store: the only copy of the saved configs is the store's. */
   const reload = useCallback(async () => {
+    const sequence = ++reloadSequence.current;
     try {
       const [loaded, saved, chosen, names] = await Promise.all([
         store.getConfig(),
@@ -184,6 +196,9 @@ function SidePanelView({
         store.getSelectedVoices(),
         store.getVoiceNames(),
       ]);
+      // A newer reload started while this one was reading; its answers are
+      // about a state this one cannot see, so they must not overwrite it.
+      if (sequence !== reloadSequence.current) return;
       setConfig(loaded);
       setSavedConfigs(saved);
       setVoices(chosen);
@@ -198,6 +213,16 @@ function SidePanelView({
   useEffect(() => {
     void reload().finally(() => setLoading(false));
   }, [reload]);
+
+  // Declared before the voice-picker branch below: it is a hook, and the
+  // branch returns early.
+  const tabList = useTabList({
+    selected: TABS.findIndex(({ id }) => id === tab),
+    select: (index) => {
+      const next = TABS[index];
+      if (next) setTab(next.id);
+    },
+  });
 
   if (pickingVoice) {
     return (
@@ -253,8 +278,13 @@ function SidePanelView({
     <div class="sidepanel">
       <header class="header">
         <h1>SayLoud</h1>
-        <div class="tabs" role="tablist" aria-label={t('panel.sections')}>
-          {TABS.map(({ id, labelKey }) => (
+        <div
+          class="tabs"
+          role="tablist"
+          aria-label={t('panel.sections')}
+          onKeyDown={tabList.onKeyDown}
+        >
+          {TABS.map(({ id, labelKey }, index) => (
             <button
               key={id}
               type="button"
@@ -265,6 +295,8 @@ function SidePanelView({
               // Only the selected tab points at a panel: the others' panels are
               // not mounted, and `aria-controls` on a missing id is a lie.
               aria-controls={tab === id ? `panel-${id}` : undefined}
+              // One Tab stop for the whole list; the arrow keys move inside it.
+              tabIndex={tabList.tabIndex(index)}
               onClick={() => setTab(id)}
             >
               {t(labelKey)}

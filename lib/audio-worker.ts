@@ -21,6 +21,7 @@
  *   message event and once as a rejected `sendMessage`.
  */
 import type { CacheIdentity } from './cache-manager';
+import { isLoopbackUrl } from './loopback';
 import type {
   OffscreenCommand,
   OffscreenErrorCode,
@@ -113,15 +114,7 @@ const MAX_PREFETCH_QUEUE = 8;
  * service that declares more from taking the reader's bandwidth.
  */
 export function prefetchConcurrency(config: ProviderConfig): number {
-  if (config.provider === 'openai-compat') {
-    try {
-      const host = new URL(config.baseUrl).hostname.toLowerCase();
-      if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]')
-        return 1;
-    } catch {
-      // Invalid URLs are handled by the provider.
-    }
-  }
+  if (config.provider === 'openai-compat' && isLoopbackUrl(config.baseUrl)) return 1;
   return 2;
 }
 

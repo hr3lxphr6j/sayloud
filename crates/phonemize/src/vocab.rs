@@ -201,7 +201,11 @@ pub fn validate_phonemes(phonemes: &str, vocab: Vocab) -> Result<(), VocabError>
     let mut missing: Vec<char> = Vec::new();
 
     for character in phonemes.chars() {
-        if character.is_whitespace()
+        // Only the ASCII space is a separator. `char::is_whitespace` would also
+        // let U+0085, U+2028 and the like through, and the tokenizer has no
+        // reason to keep them: every pipeline ends by collapsing its whitespace
+        // to U+0020, and the vocabulary itself contains that one character.
+        if character == ' '
             || characters.contains(&character)
             || STRIPPED_BY_THE_NORMALIZER.contains(&character)
         {
@@ -224,7 +228,15 @@ pub fn validate_phonemes(phonemes: &str, vocab: Vocab) -> Result<(), VocabError>
 }
 
 /// Phonemes the chosen model's tokenizer would drop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the {} vocabulary has no {} in {:?} — the tokenizer would drop {} silently, \
+     so the voice and the language disagree",
+    self.vocab.name(),
+    describe(&self.characters),
+    self.phonemes,
+    if self.characters.len() == 1 { "it" } else { "them" },
+)]
 pub struct VocabError {
     /// Which vocabulary was being checked, and therefore which voice was chosen.
     pub vocab: Vocab,
@@ -240,27 +252,6 @@ impl VocabError {
         "vocabulary-mismatch"
     }
 }
-
-impl std::fmt::Display for VocabError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the {} vocabulary has no {} in {:?} — the tokenizer would drop {} silently, \
-             so the voice and the language disagree",
-            self.vocab.name(),
-            describe(&self.characters),
-            self.phonemes,
-            if self.characters.len() == 1 {
-                "it"
-            } else {
-                "them"
-            },
-        )
-    }
-}
-
-impl std::error::Error for VocabError {}
-
 /// The characters, each with its code point.
 ///
 /// The code point is not decoration: two of the characters that matter here are
@@ -321,3 +312,75 @@ fn parse_vocabulary(content: &'static str) -> HashSet<char> {
 
 static VOCABULARY_V1_CHARS: OnceLock<HashSet<char>> = OnceLock::new();
 static VOCABULARY_V11_ZH_CHARS: OnceLock<HashSet<char>> = OnceLock::new();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The TypeScript half of the stripped-marks contract, parsed from source.
+    ///
+    /// `lib/models/word-timings.ts` counts token positions with the same two
+    /// marks named here, and the two constants are hand-written copies. A copy
+    /// that drifts is invisible until word timings land on the wrong syllable, so
+    /// this reads the other file and compares the sets rather than trusting the
+    /// comments on either side to stay true.
+    fn typescript_stripped_marks() -> Vec<char> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../lib/models/word-timings.ts");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("no {}: {error}", path.display()));
+
+        let marker = "const STRIPPED_BY_THE_NORMALIZER = [";
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("{} has no {marker:?}", path.display()))
+            + marker.len();
+        let end = source[start..]
+            .find(']')
+            .map(|end| start + end)
+            .unwrap_or_else(|| panic!("{}'s list is not closed", path.display()));
+
+        let mut marks = Vec::new();
+        let mut rest = &source[start..end];
+        while let Some(index) = rest.find("\\u{") {
+            let digits = &rest[index + 3..];
+            let close = digits
+                .find('}')
+                .unwrap_or_else(|| panic!("an escape in {} is not closed", path.display()));
+            let code = u32::from_str_radix(&digits[..close], 16)
+                .unwrap_or_else(|_| panic!("{:?} is not a code point", &digits[..close]));
+            marks.push(char::from_u32(code).unwrap_or_else(|| panic!("U+{code:X} is not a char")));
+            rest = &digits[close + 1..];
+        }
+        marks
+    }
+
+    #[test]
+    fn the_typescript_stripped_marks_are_the_same_two_characters() {
+        let mut rust = STRIPPED_BY_THE_NORMALIZER.to_vec();
+        let mut typescript = typescript_stripped_marks();
+        rust.sort_unstable();
+        typescript.sort_unstable();
+
+        assert_eq!(
+            rust, typescript,
+            "`STRIPPED_BY_THE_NORMALIZER` in vocab.rs and word-timings.ts disagree"
+        );
+    }
+
+    #[test]
+    fn only_the_ascii_space_is_a_separator() {
+        // The vocabulary has U+0020, so the space passes through the table; the
+        // explicit arm is the contract. A Unicode whitespace the tokenizer would
+        // not keep is a mismatch, not a separator.
+        assert!(validate_phonemes("a b", Vocab::V1_0).is_ok());
+        let error = validate_phonemes("a\u{0085}b", Vocab::V1_0)
+            .expect_err("NEL is not in the vocabulary and is not U+0020");
+        assert_eq!(error.characters, vec!['\u{0085}']);
+    }
+
+    #[test]
+    fn the_normalizer_stripped_marks_are_allowed_by_name() {
+        assert!(validate_phonemes("\u{032F}\u{0329}", Vocab::V1_0).is_ok());
+    }
+}

@@ -33,6 +33,7 @@
 import { env } from '@huggingface/transformers';
 import { installFetchPatch } from '~/lib/models/fetch-patch';
 import { KokoroEngine } from '~/lib/models/kokoro-engine';
+import { pcmForTransfer } from '~/lib/models/pcm-transfer';
 import { CANONICAL_HOST, type ModelSource } from '~/lib/models/urls';
 import {
   isWorkerRequest,
@@ -131,7 +132,12 @@ const engine = new KokoroEngine();
 scope.addEventListener('message', (event: MessageEvent) => {
   const request: unknown = event.data;
   if (!isWorkerRequest(request)) return;
-  void handle(request);
+  // `handle` catches per request, so a rejection here is a failure to *answer*
+  // (`postMessage` on a closed port), and an unlogged one would be the only
+  // trace of it.
+  void handle(request).catch((error: unknown) => {
+    console.error('[SayLoud] the kokoro worker could not answer', error);
+  });
 });
 
 async function handle(request: WorkerRequest): Promise<void> {
@@ -171,12 +177,14 @@ async function handle(request: WorkerRequest): Promise<void> {
           request.lang
         );
         // Transferred rather than copied: a ten-second sentence is 960 KB, and
-        // this side has no further use for it.
+        // this side has no further use for it. `pcmForTransfer` is what makes
+        // the transfer the whole buffer *and* only this view's samples.
+        const audio = pcmForTransfer(pcm);
         scope.postMessage(
           timings === undefined
-            ? { type: 'pcm', id: request.id, pcm, sampleRate }
-            : { type: 'pcm', id: request.id, pcm, sampleRate, timings },
-          [pcm.buffer]
+            ? { type: 'pcm', id: request.id, pcm: audio, sampleRate }
+            : { type: 'pcm', id: request.id, pcm: audio, sampleRate, timings },
+          [audio.buffer]
         );
       } catch (error) {
         // A cancellation is the caller's own decision and it has already
@@ -190,8 +198,16 @@ async function handle(request: WorkerRequest): Promise<void> {
       engine.cancel(request.id);
       return;
 
-    default:
+    case 'dispose':
       engine.dispose();
+      return;
+
+    default: {
+      // Unreachable, and a compile error if a request type is ever added
+      // without a branch here — which is what `default:` used to hide.
+      const unhandled: never = request;
+      return unhandled;
+    }
   }
 }
 

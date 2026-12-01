@@ -335,6 +335,7 @@ export const en = {
   'pdf.sidebar.contents': 'Contents',
   'pdf.sidebar.empty': 'No table of contents',
   'pdf.sidebar.toggle': 'Toggle the thumbnail panel',
+  'pdf.sidebar.resize': 'Resize the sidebar',
   'pdf.download': 'Download the PDF',
   'pdf.fit-width': 'Fit the page width',
   'pdf.page.previous': 'Previous page',

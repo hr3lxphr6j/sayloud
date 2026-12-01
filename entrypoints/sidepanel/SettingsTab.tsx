@@ -12,7 +12,7 @@ import type { ConfigStore, SavedConfigs, VoiceNames } from '~/lib/config-store';
 import { formatBytes } from '~/lib/format-bytes';
 import { useT } from '~/lib/i18n';
 import { PDF_INTERCEPT_ORIGINS } from '~/lib/pdf/dnr';
-import type { PermissionsApi } from '~/lib/provider-origins';
+import { type PermissionsApi, requiredOrigins } from '~/lib/provider-origins';
 import type { AdapterProviderId } from '~/lib/providers/registry';
 import type { Provider, ProviderConfig } from '~/lib/providers/types';
 import {
@@ -64,6 +64,19 @@ export function SettingsTab({
 }: SettingsTabProps) {
   const t = useT();
   const { settings: preferences, update } = useSettings(settings);
+  /**
+   * Whether a service still depends on the broad http(s) grant.
+   *
+   * Volcengine is the only provider that asks for host access, and its own
+   * pattern is declared separately in the manifest. If the PDF grant was in
+   * place when it asked, Chrome answers "already granted" without recording a
+   * second grant — so giving the broad patterns back here would silently take
+   * the service's access with them. Saved configs count too, not just the
+   * active one: switching back to a service later must not need a new prompt.
+   */
+  const providerNeedsHostGrant = [config, ...Object.values(savedConfigs)].some(
+    (candidate) => candidate !== null && candidate !== undefined && configNeedsHostGrant(candidate)
+  );
 
   return (
     <div class="stack">
@@ -82,7 +95,12 @@ export function SettingsTab({
 
       <CacheCard cache={cache} preferences={preferences} update={update} />
 
-      <PdfCard preferences={preferences} update={update} permissions={permissions} />
+      <PdfCard
+        preferences={preferences}
+        update={update}
+        permissions={permissions}
+        keepHostGrant={providerNeedsHostGrant}
+      />
 
       <Card title={t('settings.language.label')}>
         <select
@@ -105,6 +123,21 @@ export function SettingsTab({
   );
 }
 
+/**
+ * Whether a stored config still asks for host access.
+ *
+ * A malformed base URL throws while the origin is parsed. Such a config cannot
+ * be used for a request either way; counting it as "needs the grant" is the
+ * conservative direction — it keeps access rather than taking it away.
+ */
+function configNeedsHostGrant(config: ProviderConfig): boolean {
+  try {
+    return requiredOrigins(config).length > 0;
+  } catch {
+    return true;
+  }
+}
+
 interface CacheCardProps {
   cache?: CacheAdmin;
   preferences: Settings;
@@ -115,6 +148,8 @@ interface PdfCardProps {
   preferences: Settings;
   update: (patch: Partial<Settings>) => void;
   permissions?: PermissionsApi;
+  /** Whether another feature still needs the broad http(s) grant. */
+  keepHostGrant: boolean;
 }
 
 /**
@@ -124,10 +159,11 @@ interface PdfCardProps {
  * to the PDF's own site, and `permissions.request` only answers while the
  * click's user gesture is still live — so the request is started here, before
  * the first `await`, and the preference is written only after Chrome says yes.
- * Turning the switch off gives the grant back: this feature is the only reason
- * the extension ever asks for it.
+ * Turning the switch off gives the grant back, unless another feature still
+ * needs it: this is the only place the extension ever asks for the broad
+ * origins, but a provider's narrower grant can be satisfied by them.
  */
-function PdfCard({ preferences, update, permissions }: PdfCardProps) {
+function PdfCard({ preferences, update, permissions, keepHostGrant }: PdfCardProps) {
   const t = useT();
   const [denied, setDenied] = useState(false);
 
@@ -136,6 +172,10 @@ function PdfCard({ preferences, update, permissions }: PdfCardProps) {
 
     if (!checked) {
       update({ interceptPdf: false });
+      // Interception is off either way. The grant stays when revoking it would
+      // also revoke a service's access — the narrower origin cannot be told
+      // apart from the broad one after Chrome coalesced them.
+      if (keepHostGrant) return;
       void permissions
         ?.remove?.({ origins: [...PDF_INTERCEPT_ORIGINS] })
         .catch((error: unknown) => {

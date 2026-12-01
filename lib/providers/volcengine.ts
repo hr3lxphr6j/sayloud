@@ -33,6 +33,7 @@ import {
   readFirstNumber,
   readFirstString,
   readRecord,
+  readTextBody,
   readTimeMs,
   sendRequest,
 } from './http';
@@ -262,7 +263,7 @@ export class VolcengineProvider implements Provider {
       throw mapVolcengineError(response.status, await readBodyText(response));
     }
 
-    const responseText = await response.text();
+    const responseText = await readTextBody(response, 'could not read the Volcengine stream');
     const stream = parseStream(responseText);
 
     if (stream.error) {

@@ -134,4 +134,46 @@ describe('VoicePicker', () => {
     // lie the summaries then repeat.
     expect(store.saveVoiceName).not.toHaveBeenCalled();
   });
+
+  it('reloads for a config edited while the first list is still loading', async () => {
+    const calls: string[] = [];
+    let releaseFirst!: (voices: Voice[]) => void;
+    const provider = {
+      listVoices: vi.fn((config: { apiKey?: string }) => {
+        calls.push(config.apiKey ?? '');
+        if (calls.length === 1) {
+          return new Promise<Voice[]>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return Promise.resolve([{ id: 'second', name: 'Second voice' }]);
+      }),
+    } as unknown as Provider;
+    const store = {
+      getSelectedVoice: vi.fn(() => Promise.resolve(null)),
+      getVoiceNames: vi.fn(() => Promise.resolve({})),
+    } as unknown as ConfigStore;
+
+    const element = (apiKey: string) => (
+      <VoicePicker
+        schema={PROVIDER_SCHEMAS.volcengine}
+        provider={provider}
+        config={{ provider: 'volcengine', apiKey }}
+        store={store}
+      />
+    );
+    const view = render(element('first'));
+    await waitFor(() => expect(calls).toEqual(['first']));
+
+    // The user fixes the key while the first list request is in flight. The
+    // old list belongs to the old key, so it must be abandoned and refetched.
+    view.rerender(element('second'));
+    await waitFor(() => expect(calls).toEqual(['first', 'second']));
+    expect(await screen.findByText('Second voice')).toBeTruthy();
+
+    // The superseded request answers last; it must not replace the newer list.
+    releaseFirst([{ id: 'first', name: 'First voice' }]);
+    await waitFor(() => expect(screen.getByText('Second voice')).toBeTruthy());
+    expect(screen.queryByText('First voice')).toBeNull();
+  });
 });

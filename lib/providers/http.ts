@@ -6,7 +6,7 @@
  * JSON — are identical across services, so they live here.
  */
 import { isRecord } from '../records';
-import { isAbortError, networkError, ProviderError } from './errors';
+import { errorMessage, isAbortError, networkError, ProviderError } from './errors';
 
 /**
  * Re-exported for the adapters, which read records out of a JSON body.
@@ -51,16 +51,58 @@ export function normalizeBaseUrl(baseUrl: string): string {
 }
 
 /**
+ * Read a response body, translating a broken read into the same vocabulary as
+ * a broken request.
+ *
+ * A body that dies mid-read is a transport failure, not a cache or parse
+ * failure, and a cancellation belongs to the caller. Reads used to be left
+ * unguarded, so a dropped connection escaped as a bare `TypeError` the engine
+ * could not classify.
+ */
+function readFailure(error: unknown, context: string): unknown {
+  if (isAbortError(error)) return error;
+  const cause = errorMessage(error);
+  return new ProviderError('network-error', `${context}: ${cause}`, error);
+}
+
+/**
+ * Read a successful response's text body.
+ *
+ * Unlike `readBodyText` in `errors.ts`, which is best-effort because it feeds
+ * an error message whose status already tells the story, a failure here is
+ * reported: the caller asked for the payload and did not get it.
+ */
+export async function readTextBody(response: Response, context: string): Promise<string> {
+  try {
+    return await response.text();
+  } catch (error) {
+    throw readFailure(error, context);
+  }
+}
+
+/** Read a successful response's binary body, with the same classification. */
+export async function readBytesBody(response: Response, context: string): Promise<ArrayBuffer> {
+  try {
+    return await response.arrayBuffer();
+  } catch (error) {
+    throw readFailure(error, context);
+  }
+}
+
+/**
  * Read a successful response's JSON body.
  *
  * A body that is not JSON means the server answered with something other than
  * what it advertised — an HTML error page from a proxy is the usual case — so
  * it is reported with the caller's own wording instead of escaping as a bare
- * `SyntaxError` the engine cannot classify.
+ * `SyntaxError` the engine cannot classify. A read that fails is a transport
+ * failure, and a cancellation is the caller's decision, so both are kept apart
+ * from the parse failure.
  */
 export async function readJsonBody(response: Response, invalidMessage: string): Promise<unknown> {
+  const text = await readTextBody(response, 'could not read the response body');
   try {
-    return await response.json();
+    return JSON.parse(text) as unknown;
   } catch {
     throw new ProviderError('unknown', invalidMessage);
   }
@@ -70,14 +112,23 @@ export async function readJsonBody(response: Response, invalidMessage: string): 
  * Decode standard or URL-safe base64 into bytes.
  *
  * Provider chunks arrive padded or not, sometimes with embedded newlines, and
- * `atob` rejects all of those, so the input is normalized first.
+ * `atob` rejects all of those, so the input is normalized first. A body that
+ * is not base64 at all is reported as a provider failure: `atob` throws an
+ * `InvalidCharacterError`, which is not something the engine can classify.
  */
 export function decodeBase64(input: string): ArrayBuffer {
   const normalized = input.replace(/\s/g, '').replace(/-/g, '+').replace(/_/g, '/');
   if (normalized.length === 0) return new ArrayBuffer(0);
 
   const padding = (4 - (normalized.length % 4)) % 4;
-  const binary = atob(normalized + '='.repeat(padding));
+  let binary: string;
+  try {
+    binary = atob(normalized + '='.repeat(padding));
+  } catch (error) {
+    throw new ProviderError('unknown', 'the server returned audio that is not valid base64', {
+      cause: errorMessage(error),
+    });
+  }
 
   const buffer = new ArrayBuffer(binary.length);
   const bytes = new Uint8Array(buffer);
@@ -160,16 +211,37 @@ export function parseSse(text: string): SseEvent[] {
  * A frame that does not parse does not end the scan: the search restarts one
  * character later, so a stray `{` or a corrupt frame cannot swallow the valid
  * frames that follow it. A trailing partial object is simply left unread.
+ *
+ * Brace matching for a brace in code context is precomputed (`objectCloses`)
+ * instead of rescanned from every `{`: a proxy error page made of CSS/JS
+ * braces has thousands of objects that never close, and rescanning the rest of
+ * the body for each one is quadratic — seconds for a few hundred kilobytes,
+ * minutes for a megabyte. A brace *inside* a string is not a frame the service
+ * sent; it is still tried (that is how a stream resynchronises after a corrupt
+ * frame) with a fixed work budget, so a page made of `"{"` cannot bring the
+ * quadratic cost back.
  */
 export function parseJsonChunks(text: string): unknown[] {
   const chunks: unknown[] = [];
+  const closes = objectCloses(text);
+  /** Characters the fallback scan may still spend (see `scanObjectEnd`). */
+  let fallbackBudget = Math.max(4_096, text.length * 2);
   let index = 0;
 
   while (index < text.length) {
     const start = text.indexOf('{', index);
     if (start < 0) break;
 
-    const end = findObjectEnd(text, start);
+    let end = closes.get(start) ?? -1;
+    if (end < 0 && fallbackBudget > 0) {
+      // Either a brace inside a string or one that never closes in the body's
+      // own scan. A fresh scan answers both the way the old scanner did, and
+      // the budget keeps a page full of unmatched braces linear.
+      const scan = scanObjectEnd(text, start, fallbackBudget);
+      fallbackBudget -= scan.scanned;
+      end = scan.end;
+    }
+
     if (end < 0) {
       // The object never closes — treat this brace as noise and look for the
       // next one rather than giving up on the rest of the body.
@@ -189,15 +261,70 @@ export function parseJsonChunks(text: string): unknown[] {
   return chunks;
 }
 
-/** Index of the `}` closing the object that starts at `start`, or -1. */
-function findObjectEnd(text: string, start: number): number {
+/**
+ * The matching `}` of every brace in code context, in one pass.
+ *
+ * A scan started at a brace begins in code context, so for a brace that is
+ * also code in a scan of the body as a whole, the two scans agree from that
+ * brace on and the matching `}` is the same. That covers every brace a real
+ * chunk stream can start a frame at; a brace inside a string, and a brace that
+ * never closes, are left to `scanObjectEnd`, which reproduces the old
+ * scanner's answer for them.
+ */
+function objectCloses(text: string): Map<number, number> {
+  const closes = new Map<number, number>();
+  const stack: number[] = [];
+  let inString = false;
+  let escaped = false;
+
+  for (let index = 0; index < text.length; index++) {
+    const char = text.charAt(index);
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === '{') {
+      stack.push(index);
+      continue;
+    }
+    if (char === '}') {
+      const start = stack.pop();
+      if (start !== undefined) closes.set(start, index);
+    }
+  }
+
+  return closes;
+}
+
+/**
+ * The closing `}` of an object starting at `start`, or -1 within `budget`
+ * characters.
+ *
+ * The scanner `parseJsonChunks` used to run from every brace; kept for braces
+ * inside strings, where a fresh scan is the only way to reproduce the old
+ * resynchronisation. Returns how much of the budget it consumed so the caller
+ * can keep the total work bounded.
+ */
+function scanObjectEnd(
+  text: string,
+  start: number,
+  budget: number
+): { end: number; scanned: number } {
   let depth = 0;
   let inString = false;
   let escaped = false;
 
   for (let index = start; index < text.length; index++) {
-    const char = text.charAt(index);
+    if (index - start >= budget) return { end: -1, scanned: budget };
 
+    const char = text.charAt(index);
     if (inString) {
       if (escaped) escaped = false;
       else if (char === '\\') escaped = true;
@@ -215,12 +342,12 @@ function findObjectEnd(text: string, start: number): number {
     }
     if (char === '}') {
       depth--;
-      if (depth === 0) return index;
-      if (depth < 0) return -1;
+      if (depth === 0) return { end: index, scanned: index - start + 1 };
+      if (depth < 0) return { end: -1, scanned: index - start + 1 };
     }
   }
 
-  return -1;
+  return { end: -1, scanned: text.length - start };
 }
 
 /** Read `record[key]` when it is a string. */

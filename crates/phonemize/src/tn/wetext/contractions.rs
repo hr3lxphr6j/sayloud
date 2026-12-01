@@ -65,17 +65,24 @@ const MONTH_ABBREVS: &[(&str, &str)] = &[
     ("dec.", "december"),
 ];
 
-/// The embedded tables, parsed once each.
+/// The three embedded tables, parsed together.
 ///
-/// The JSON is `include_str!`'d, so a table that does not parse is a defect in
-/// this build and not something a caller can cause or recover from. Each table is
-/// parsed exactly once, so every reader of it sees the same map.
-static CONTRACTIONS_TABLE: LazyLock<HashMap<String, String>> =
-    LazyLock::new(|| parse_table(CONTRACTIONS_JSON, "contractions_dict.json"));
-static LEFTOVERS_TABLE: LazyLock<HashMap<String, String>> =
-    LazyLock::new(|| parse_table(LEFTOVERS_JSON, "leftovers_dict.json"));
-static SLANG_TABLE: LazyLock<HashMap<String, String>> =
-    LazyLock::new(|| parse_table(SLANG_JSON, "slang_dict.json"));
+/// They are *parsed for the build and then dropped*, rather than kept in
+/// `LazyLock` statics: [`Tables::new`] copies what the automaton needs (the
+/// keys into the automaton, the expansions into [`Rule`]) and nothing reads the
+/// maps after that. Three `HashMap`s of 6.5 KB of JSON are small but they are
+/// permanent wasm heap, and a table that is never read again should not be.
+fn parsed_tables() -> (
+    HashMap<String, String>,
+    HashMap<String, String>,
+    HashMap<String, String>,
+) {
+    (
+        parse_table(CONTRACTIONS_JSON, "contractions_dict.json"),
+        parse_table(LEFTOVERS_JSON, "leftovers_dict.json"),
+        parse_table(SLANG_JSON, "slang_dict.json"),
+    )
+}
 
 /// Parse one embedded table, naming it in the panic a malformed file produces.
 ///
@@ -178,10 +185,11 @@ static TABLES: LazyLock<Tables> = LazyLock::new(Tables::new);
 
 impl Tables {
     fn new() -> Self {
+        let (contractions, leftovers, slang) = parsed_tables();
         let mut entries: Vec<(String, Rule)> = Vec::new();
-        let conventions = convention_keys();
+        let conventions = convention_keys(&slang);
 
-        for (key, expansion) in merged_tables() {
+        for (key, expansion) in merged_tables(&contractions, &leftovers, &slang) {
             let first = key.chars().next().expect("no key is empty");
             let last = key.chars().next_back().expect("no key is empty");
             let rule = Rule {
@@ -349,24 +357,32 @@ pub fn warm_up() {
 /// entries with an empty expansion are dropped. Later tables overwrite earlier
 /// ones on the same key.
 ///
+/// The maps are arguments rather than statics: [`Tables::new`] is the only
+/// production caller, and dropping the three parsed tables after the automaton
+/// and its rules exist keeps them out of the wasm's permanent heap.
+///
 /// The tests use this as well, to build the regex reference implementation.
-fn merged_tables() -> HashMap<String, String> {
+fn merged_tables(
+    contractions: &HashMap<String, String>,
+    leftovers: &HashMap<String, String>,
+    slang: &HashMap<String, String>,
+) -> HashMap<String, String> {
     let mut map = HashMap::new();
 
     // Standard contractions
-    for (key, value) in CONTRACTIONS_TABLE.iter() {
+    for (key, value) in contractions.iter() {
         map.insert(key.to_lowercase(), value.clone());
     }
 
     // Leftovers, skipping empty mappings such as "'all" → ""
-    for (key, value) in LEFTOVERS_TABLE.iter() {
+    for (key, value) in leftovers.iter() {
         if !value.is_empty() {
             map.insert(key.to_lowercase(), value.clone());
         }
     }
 
     // Slang
-    for (key, value) in SLANG_TABLE.iter() {
+    for (key, value) in slang.iter() {
         map.insert(key.to_lowercase(), value.clone());
     }
 
@@ -407,8 +423,8 @@ fn merged_tables() -> HashMap<String, String> {
 ///
 /// The Python package matches these case-insensitively and turns `It's 500 BC`
 /// into `It is 500 BECAUSE`. This is a deliberate difference.
-fn convention_keys() -> HashSet<String> {
-    SLANG_TABLE
+fn convention_keys(slang: &HashMap<String, String>) -> HashSet<String> {
+    slang
         .keys()
         .map(|key| key.to_lowercase())
         .filter(|key| is_a_convention_rather_than_a_word(key))
@@ -462,6 +478,17 @@ const SLANG_KEYS: &[&str] = &["gonna", "wanna", "gotta", "dunno", "gimme", "lemm
 /// tables is one the fast path looks for without a second edit. Not every apostrophe-less key is
 /// listed: `whats` and the like expand only when the text also contains an
 /// apostrophe, which is the trade the fast path makes.
+///
+/// **Through [`crate::tn::wetext::Normalizer`] this list is unreachable.**
+/// `normalizer.rs` calls [`fix_contractions`] only when [`has_apostrophe`] is
+/// true, which is Python `wetext` 0.1.8's guard (`utils.py: if
+/// config.fix_contractions and "'" in text`). A sentence with no apostrophe is
+/// therefore left alone, and the reading is still right: the CMU dictionary has
+/// `gonna` and the grammar reads `Jan.`. Making the normalizer use this list
+/// would change English phonemes for those sentences in a way the reference does
+/// not, so it is the direct-call fast path and the thing
+/// `tests/wetext_en.rs::apostrophe_less_keys_follow_upstreams_apostrophe_guard`
+/// pins.
 fn needs_expansion(text: &str) -> bool {
     SLANG_KEYS
         .iter()
@@ -486,3 +513,21 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 #[path = "contractions_tests.rs"]
 mod tests;
+
+/// The merged tables, for the tests that build the regex reference from them.
+///
+/// Production parses the three maps inside [`Tables::new`] and drops them; this
+/// wrapper exists because a test wants the whole map rather than the automaton's
+/// copy of it.
+#[cfg(test)]
+fn merged_tables_for_test() -> HashMap<String, String> {
+    let (contractions, leftovers, slang) = parsed_tables();
+    merged_tables(&contractions, &leftovers, &slang)
+}
+
+/// The text-speak keys, for the tests that need the case rule separately.
+#[cfg(test)]
+fn convention_keys_for_test() -> HashSet<String> {
+    let (_, _, slang) = parsed_tables();
+    convention_keys(&slang)
+}

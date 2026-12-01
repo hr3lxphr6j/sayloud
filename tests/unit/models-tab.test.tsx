@@ -41,8 +41,9 @@ function routesFor(model: OnDeviceModel, tiers: readonly ModelTier[]): Record<st
       const url = resolveUrl(canonicalModelUrl(model.repo, file), HUGGINGFACE);
       // Four bytes whatever the file claims to be: the downloader trusts the
       // registry's measured size for progress, so a 325 MB allocation would
-      // slow the suite down and prove nothing.
-      routes[url] = { bytes: bytesOf(4) };
+      // slow the suite down and prove nothing. A `.json` file still has to
+      // parse, because the downloader checks that before caching it.
+      routes[url] = file.endsWith('.json') ? { json: {} } : { bytes: bytesOf(4) };
     }
   }
   return routes;
@@ -249,10 +250,6 @@ describe('downloading the model', () => {
     const body = controllableBody();
     const routes = routesFor(KOKORO_82M, [fp32]);
     routes[onnxUrl] = { body: body.body };
-    // The shared files have to answer too.
-    routes[resolveUrl(canonicalModelUrl(KOKORO_82M.repo, 'config.json'), HUGGINGFACE)] = {
-      bytes: bytesOf(4),
-    };
 
     const built = renderTab({ routes });
     await screen.findByText('Kokoro 82M');
@@ -534,6 +531,57 @@ describe('the download source', () => {
       host: 'custom',
       customHostUrl: 'https://mirror.test/models',
     });
+  });
+
+  it('validates the URL carried by the change event, not the previous render', async () => {
+    const built = renderTab();
+    const select = (await screen.findByLabelText('Download source')) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: 'custom' } });
+
+    const input = (await screen.findByLabelText('Mirror URL')) as HTMLInputElement;
+    // `input` and `change` reach the same field in one turn when the browser
+    // commits an edit, so the rendered `customUrl` can still be the empty
+    // string. The event's own value is the one that is about to be stored.
+    fireEvent.change(input, { target: { value: 'https://mirror.test/models' } });
+
+    await waitFor(() =>
+      expect(built.storage.data.get(MODEL_SOURCE_KEY)).toEqual({
+        host: 'custom',
+        customHostUrl: 'https://mirror.test/models',
+      })
+    );
+    expect(screen.queryByText('Enter a complete http:// or https:// URL.')).toBeNull();
+  });
+
+  it('does not store an unusable URL behind a valid one left in the state', async () => {
+    const built = renderTab();
+    const select = (await screen.findByLabelText('Download source')) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: 'custom' } });
+
+    const input = (await screen.findByLabelText('Mirror URL')) as HTMLInputElement;
+    fireEvent.input(input, { target: { value: 'https://mirror.test/models' } });
+    fireEvent.change(input, { target: { value: 'https://mirror.test/models' } });
+    await screen.findByText('Source saved.');
+    const saved = built.storage.data.get(MODEL_SOURCE_KEY);
+
+    // The change carries a bad URL while the rendered state still holds the
+    // good one. A check against the state would let this through, and the
+    // store would normalize it to `auto` — quietly dropping the mirror.
+    fireEvent.change(input, { target: { value: 'ftp://mirror.test/models' } });
+
+    expect(screen.getByText('Enter a complete http:// or https:// URL.')).toBeTruthy();
+    expect(built.storage.data.get(MODEL_SOURCE_KEY)).toEqual(saved);
+  });
+
+  it('announces a failed source write as an alert', async () => {
+    const built = renderTab();
+    vi.spyOn(built.models.store, 'setSource').mockRejectedValue(new Error('blocked'));
+    const select = (await screen.findByLabelText('Download source')) as HTMLSelectElement;
+
+    fireEvent.change(select, { target: { value: 'huggingface' } });
+
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('Could not save the source');
   });
 });
 

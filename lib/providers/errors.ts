@@ -253,6 +253,60 @@ export interface HttpErrorMapping<Code extends string | number> {
 }
 
 /**
+ * How much of a provider's error body `details` keeps.
+ *
+ * Enough to recognize the gateway and its request id, not enough to turn a
+ * logged error into a copy of a page (or of a request echo carrying keys).
+ */
+const MAX_DETAIL_BODY = 2_048;
+
+/**
+ * The field names whose value must never reach a log.
+ *
+ * `authorization` covers the `Authorization` header; the rest are the shapes an
+ * OpenAI-compatible gateway and a cloud TTS console use for their keys.
+ */
+const SECRET_NAME =
+  '(?:authorization|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|token|secret|password)';
+
+/** A JSON member (`"api_key": "…"`): the value goes, the structure stays. */
+const SECRET_MEMBER = new RegExp(
+  String.raw`("${SECRET_NAME}"\s*:\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,\s}]+)`,
+  'gi'
+);
+
+/** A header line (`X-Api-Key: …`), where the value runs to the end of the line. */
+const SECRET_HEADER = new RegExp(
+  String.raw`^(\s*(?:[A-Za-z0-9]+-)?${SECRET_NAME}\s*:\s*).*$`,
+  'gim'
+);
+
+/** A form or query field (`api_key=…`). */
+const SECRET_FIELD = new RegExp(String.raw`(\b${SECRET_NAME}=)[^&\s,;]+`, 'gi');
+
+/** An auth scheme and its credential, in prose as well as in a header value. */
+const AUTH_SCHEME = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
+
+/**
+ * An error body with credentials removed and an over-long tail dropped.
+ *
+ * `details` is attached to every `ProviderError` and ends up in `console.error`
+ * output (the model and provider panels log the error object), where a gateway
+ * that echoes the request would also echo its `Authorization` header. The
+ * rest — status, service code, message, request id — is what triage needs.
+ */
+function redactErrorBody(body: string): string {
+  const redacted = body
+    .replace(SECRET_MEMBER, '$1"[redacted]"')
+    .replace(SECRET_HEADER, '$1[redacted]')
+    .replace(SECRET_FIELD, '$1[redacted]')
+    .replace(AUTH_SCHEME, '$1 [redacted]');
+  return redacted.length > MAX_DETAIL_BODY
+    ? `${redacted.slice(0, MAX_DETAIL_BODY - 1)}…`
+    : redacted;
+}
+
+/**
  * Map a non-2xx response onto a `ProviderError`.
  *
  * The service's own code wins over the HTTP status: several services report
@@ -265,9 +319,12 @@ export function mapHttpError<Code extends string | number>(
   body: string,
   mapping: HttpErrorMapping<Code>
 ): ProviderError {
-  const message = mapping.readMessage?.(body) ?? messageFromBody(body, `HTTP ${status}`);
+  const read = mapping.readMessage?.(body) ?? messageFromBody(body, `HTTP ${status}`);
+  // The message is shown in the panel and logged with the error, so a body that
+  // was echoed back verbatim must not carry a key through either path.
+  const message = redactErrorBody(read);
   const code = mapping.readCode(body);
-  const details = { status, code, body };
+  const details = { status, code, body: redactErrorBody(body) };
 
   const mapped = code === undefined ? undefined : mapping.mapCode(code);
   if (mapped) return new ProviderError(mapped, message, details);

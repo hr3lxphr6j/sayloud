@@ -30,7 +30,7 @@ mod common;
 
 use common::{chinese_tn, japanese_tn, wetext_fsts, WETEXT_EN_NAMES};
 use phonemize::tn;
-use phonemize::tn::wetext::Normalizer;
+use phonemize::tn::Normalizer;
 
 /// The English engine, built straight from the shipped grammars.
 fn english() -> Option<tn::Normalizer> {

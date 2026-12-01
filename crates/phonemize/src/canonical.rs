@@ -69,7 +69,9 @@ pub fn fold_spanned(text: &str, lang: Lang) -> SpannedText {
 /// two, is a change even though every character in it is ordinary.
 fn needs_fold(text: &str) -> bool {
     let mut after_space = true;
-    for ch in text.chars() {
+    let mut previous = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         if ch.is_whitespace() {
             // A single interior space is left alone; anything else — a leading
             // space, a run, or a whitespace that is not U+0020 — is a rewrite.
@@ -77,34 +79,50 @@ fn needs_fold(text: &str) -> bool {
                 return true;
             }
             after_space = true;
+            previous = Some(ch);
             continue;
         }
-        if is_trigger(ch) {
+        if is_trigger(ch, previous, chars.peek().copied()) {
             return true;
         }
         after_space = false;
+        previous = Some(ch);
     }
     after_space && !text.is_empty()
 }
 
 /// A character the fold has an opinion about.
-fn is_trigger(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{fb00}'..='\u{fb06}'            // ligatures
-            | '\u{00ad}' | '\u{200b}' | '\u{2060}' | '\u{feff}' // invisible
-            | '\u{00b9}' | '\u{00b2}' | '\u{00b3}'              // ¹ ² ³
-            | '\u{2070}' | '\u{2074}'..='\u{2079}'              // ⁰ ⁴–⁹
-            | '\u{2080}'..='\u{2089}'                           // ₀–₉
-            | '\u{2460}'..='\u{249b}'                           // ①–⑳ ⑴–⒇ ⒈–⒛
-            | '\u{3220}'..='\u{3229}'                           // ㈠–㈩
-            | '\u{3280}'..='\u{3289}'                           // ㊀–㊉
-            | '\u{2160}'..='\u{2188}'                           // Roman, upper and lower
-            | '\u{2010}' | '\u{2011}' | '\u{2013}'..='\u{2015}' // dashes
-            | '\u{2212}'                                        // minus
-            | '\u{ff61}'..='\u{ff9f}'                           // half-width kana
-            | '\u{2116}' | '\u{2121}' | '\u{3231}' | '\u{3232}' // № ℡ ㈱ ㈲
-    )
+///
+/// The dashes are the one context-sensitive case: `fold_owned_spanned` rewrites
+/// `–`, `—` and `―` to `-` only between two ASCII digits, and leaves them alone
+/// anywhere else. A text holding a typographic dash in prose therefore has
+/// nothing for the fold to do, and the identity fast path is the right answer.
+fn is_trigger(ch: char, previous: Option<char>, next: Option<char>) -> bool {
+    match ch {
+        '\u{2013}' | '\u{2014}' | '\u{2015}' => {
+            previous.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit())
+        }
+        _ => matches!(
+            ch,
+            '\u{fb00}'..='\u{fb06}'            // ligatures
+                | '\u{00ad}' | '\u{200b}' | '\u{2060}' | '\u{feff}' // invisible
+                | '\u{00b9}' | '\u{00b2}' | '\u{00b3}'              // ¹ ² ³
+                | '\u{2070}' | '\u{2074}'..='\u{2079}'              // ⁰ ⁴–⁹
+                | '\u{2080}'..='\u{2089}'                           // ₀–₉
+                | '\u{2460}'..='\u{249b}'                           // ①–⑳ ⑴–⒇ ⒈–⒛
+                | '\u{3220}'..='\u{3229}'                           // ㈠–㈩
+                | '\u{3280}'..='\u{3289}'                           // ㊀–㊉
+                // Roman, upper and lower. U+2183/U+2184 are left out: they are
+                // in the contiguous run but `roman_value` has no reading for
+                // them, so the fold emits them unchanged and the fast path is
+                // correct.
+                | '\u{2160}'..='\u{2182}' | '\u{2185}'..='\u{2188}'
+                | '\u{2010}' | '\u{2011}'                              // dashes (always)
+                | '\u{2212}'                                            // minus
+                | '\u{ff61}'..='\u{ff9f}'                               // half-width kana
+                | '\u{2116}' | '\u{2121}' | '\u{3231}' | '\u{3232}'   // № ℡ ㈱ ㈲
+        ),
+    }
 }
 
 fn fold_owned(text: &str, lang: Lang) -> String {
@@ -578,6 +596,24 @@ mod tests {
             fold("\u{200d}\u{200c}\u{fe0f}", Lang::En),
             "\u{200d}\u{200c}\u{fe0f}"
         );
+    }
+
+    #[test]
+    fn the_fast_path_only_fires_for_the_dashes_that_change() {
+        // The fold rewrites a dash only between two ASCII digits; in prose it
+        // leaves the character alone, so the identity path is the right answer.
+        assert!(!needs_fold("a–b"));
+        assert!(!needs_fold("a—b"));
+        assert!(!needs_fold("a―b"));
+        assert!(needs_fold("1990–1995"));
+        assert!(needs_fold("1—2"));
+
+        // U+2183/U+2184 are Roman-numeral code points with no reading in
+        // `roman_value`, so the fold emits them unchanged.
+        assert!(!needs_fold("\u{2183}\u{2184}"));
+        // Their neighbours in the run do have a reading and still need the fold.
+        assert!(needs_fold("\u{2182}"));
+        assert!(needs_fold("\u{2185}"));
     }
 
     #[test]

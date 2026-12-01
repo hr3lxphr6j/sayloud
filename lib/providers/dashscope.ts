@@ -51,10 +51,12 @@ import {
   normalizeBaseUrl,
   parseSse,
   readArray,
+  readBytesBody,
   readFirstNumber,
   readFirstString,
   readRecord,
   readString,
+  readTextBody,
   sendRequest,
 } from './http';
 import type {
@@ -412,7 +414,7 @@ export class DashscopeProvider implements Provider {
       throw mapDashscopeError(response.status, await readBodyText(response));
     }
 
-    const stream = parseStream(await response.text());
+    const stream = parseStream(await readTextBody(response, 'could not read the DashScope stream'));
     if (stream.error) {
       // DashScope reports some failures as HTTP 200 with an error body, so the
       // stream itself has to be checked, not just the status line.
@@ -631,7 +633,7 @@ async function resolveAudio(
       );
     }
     return {
-      audio: await response.arrayBuffer(),
+      audio: await readBytesBody(response, 'the audio download failed'),
       mime: response.headers.get('content-type')?.split(';')[0] ?? AUDIO_MIME,
     };
   }

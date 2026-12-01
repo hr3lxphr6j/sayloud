@@ -216,11 +216,13 @@ fn split_erhua_coda(toneless: &str) -> (&str, bool) {
 /// field). They are separate here because they are separate problems: one is a
 /// gap in this table, the other is a character `pinyin-pro` has never seen, and
 /// the fix for each is somewhere else.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PinyinError {
     /// A syllable `pinyin-pro` produced that the syllable table has no entry for.
+    #[error("no IPA for the syllable {syllable:?} in {text:?}")]
     UnknownSyllable { syllable: String, text: String },
     /// A character `pinyin-pro` has no reading for, so the run lost characters.
+    #[error("characters pinyin-pro could not read ({found}/{expected} returned) in {text:?}")]
     UnreadableCharacters {
         found: usize,
         expected: usize,
@@ -232,6 +234,7 @@ pub enum PinyinError {
     /// they can disagree — and slicing on a wrong boundary would move a syllable
     /// into the neighbouring word, which is audible and otherwise silent. The
     /// JavaScript's `joinByWords` makes the same check and throws the same way.
+    #[error("word boundaries cover {covered} of {syllables} syllables in {text:?}")]
     WordBoundaries {
         covered: usize,
         syllables: usize,
@@ -249,34 +252,6 @@ impl PinyinError {
         }
     }
 }
-
-impl std::fmt::Display for PinyinError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownSyllable { syllable, text } => {
-                write!(f, "no IPA for the syllable {syllable:?} in {text:?}")
-            }
-            Self::UnreadableCharacters {
-                found,
-                expected,
-                text,
-            } => write!(
-                f,
-                "characters pinyin-pro could not read ({found}/{expected} returned) in {text:?}"
-            ),
-            Self::WordBoundaries {
-                covered,
-                syllables,
-                text,
-            } => write!(
-                f,
-                "word boundaries cover {covered} of {syllables} syllables in {text:?}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PinyinError {}
 
 /// Chinese text to pinyin and to IPA.
 ///
@@ -512,9 +487,7 @@ impl ChinesePinyin {
         text: &str,
         lengths: &[usize],
     ) -> Result<String, PinyinError> {
-        Ok(self
-            .han_to_ipa_word_pieces(text, lengths)?
-            .join(" "))
+        Ok(self.han_to_ipa_word_pieces(text, lengths)?.join(" "))
     }
 
     /// A run's characters to IPA, one string per word.

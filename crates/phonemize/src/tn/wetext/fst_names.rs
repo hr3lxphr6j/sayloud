@@ -7,7 +7,6 @@
 // Shared preprocessors
 pub const FULL_TO_HALF: &str = "full_to_half.fst";
 pub const TRADITIONAL_TO_SIMPLE: &str = "traditional_to_simple.fst";
-pub const CONTRACTIONS: &str = "contractions.fst";
 pub const REMOVE_INTERJECTIONS: &str = "remove_interjections.fst";
 pub const REMOVE_PUNCTS: &str = "remove_puncts.fst";
 pub const TAG_OOV: &str = "tag_oov.fst";
@@ -15,10 +14,6 @@ pub const TAG_OOV: &str = "tag_oov.fst";
 // English TN
 pub const EN_TN_TAGGER: &str = "en/tn/tagger.fst";
 pub const EN_TN_VERBALIZER: &str = "en/tn/verbalizer.fst";
-
-// English ITN
-pub const EN_ITN_TAGGER: &str = "en/itn/tagger.fst";
-pub const EN_ITN_VERBALIZER: &str = "en/itn/verbalizer.fst";
 
 // Chinese TN
 pub const ZH_TN_TAGGER: &str = "zh/tn/tagger.fst";

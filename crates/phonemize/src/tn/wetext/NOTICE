@@ -35,6 +35,9 @@ is a notice and not a change. The eleventh, twelfth and thirteenth are the
 2026-11-30 code review's findings in the same module: a path extraction that hid
 its own errors, a token parser that rebuilt its tables every sentence, and a
 normalizer that copied every sentence twice before asking whether it needed to.
+The fourteenth and fifteenth are the second pass over that review: the
+contraction tables no longer stay resident after the automaton is built, and the
+copy's public surface is narrowed to what this crate actually uses.
 Nothing else about the normalization logic was touched.
 
 1. `text_normalizer.rs`: added `FstTextNormalizer::from_bytes`, and removed
@@ -346,3 +349,32 @@ minimum.
     calling a declined sentence a missing reading. `crate::tn::normalize` passes the
     flag on and `pipeline` uses it in place of `engine.is_some()` for Chinese and
     Japanese and in place of a second gate call for English.
+
+14. `contractions.rs`: the three embedded tables are parsed for the automaton and
+    then dropped.
+
+    `CONTRACTIONS_TABLE`, `LEFTOVERS_TABLE` and `SLANG_TABLE` were
+    `LazyLock<HashMap<String, String>>` statics. Their only reader is
+    `Tables::new`, which copies the keys into the `AhoCorasick` automaton and the
+    expansions into `Rule`; after that the maps are unreachable, but a static is
+    never dropped, so their heap stayed in the wasm for the life of the worker.
+
+    The tables are now locals in `Tables::new`: `parsed_tables` returns the three
+    maps, `merged_tables` and `convention_keys` borrow them, and the last of them
+    leaves scope when `Tables::new` returns. This is a memory change, not a
+    matching change — the test reference and every `.keys()` assertion are the
+    same data, parsed once per build instead of once per process. `warm_up` is
+    still the place the build happens (`crate::tn::engine::english` calls it in
+    `finish_loading`).
+
+15. `wetext/mod.rs` and `fst_names.rs`: the copy's public surface is the one this
+    crate uses.
+
+    The module is now `pub(crate)`, so `#![warn(dead_code)]` can see inside it
+    again; the re-exports nothing reached (`Operator`, `Result`, `Normalized`) are
+    gone, and so are three FST names nothing read (`CONTRACTIONS`,
+    `EN_ITN_TAGGER`, `EN_ITN_VERBALIZER`). The remaining ITN and post-processor
+    constants are still named by the vendored `normalizer.rs` branches; those
+    branches are off in every configuration this crate builds, but removing them
+    would be a behaviour change in the copy rather than a visibility change, so
+    they stay.

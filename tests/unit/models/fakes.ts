@@ -91,6 +91,8 @@ export interface FakeRoute {
   /** A JSON body, for the `auto` probe's `config.json`. */
   json?: unknown;
   status?: number;
+  /** Extra response headers, for the downloader's content checks. */
+  headers?: Record<string, string>;
   /** How long the source takes to answer, in milliseconds. */
   delayMs?: number;
 }
@@ -114,14 +116,15 @@ export function fakeFetch(routes: Record<string, FakeRoute>): FakeFetch {
     if (route.delayMs !== undefined) await sleep(route.delayMs, init?.signal);
 
     const status = route.status ?? 200;
-    if (route.body !== undefined) return new Response(route.body, { status });
+    const headers = route.headers === undefined ? undefined : route.headers;
+    if (route.body !== undefined) return new Response(route.body, { status, headers });
     if (route.json !== undefined) {
       return new Response(JSON.stringify(route.json), {
         status,
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...headers },
       });
     }
-    return new Response(route.bytes ?? null, { status });
+    return new Response(route.bytes ?? null, { status, headers });
   };
 
   return Object.assign(fetchLike, { calls });

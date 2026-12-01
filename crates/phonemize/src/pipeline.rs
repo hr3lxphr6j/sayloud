@@ -14,10 +14,10 @@
 //! language-specific about it is *where* in the sequence it runs — which is the
 //! caller's business and not the step's.
 
+use std::borrow::Cow;
 use std::iter::once;
 
 use crate::canonical;
-use crate::provenance::SpannedText;
 use crate::g2p::en::{EnglishError, EnglishG2p};
 use crate::g2p::ja::ipa::{fix_numeral_sound_changes, kana_to_ipa};
 use crate::g2p::ja::segmenter::{SegmenterError, SegmenterJa};
@@ -26,29 +26,30 @@ use crate::g2p::zh::segmenter::{SegmenterZh, SegmenterZhError};
 use crate::g2p::zh::text as zh_text;
 use crate::g2p::zh::text::{SpannedZhRun, ZhRun};
 use crate::g2p::zh::tone_sandhi;
+use crate::provenance::SpannedText;
 use crate::text::{
     collapse_whitespace_with_map, keep_punctuation, normalize_ja_punctuation_spanned,
     normalize_punctuation_spanned, segment_japanese_spanned, segment_text_spanned,
-    to_half_width_spanned, SpannedRun, ScriptRun,
+    to_half_width_spanned, ScriptRun, SpannedRun,
 };
-use crate::types::PhonemeSpan;
 use crate::tn::{self, Normalizer as WeTextNormalizer};
+use crate::types::PhonemeSpan;
 
 /// Why text could not be turned into phonemes.
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
     /// The Japanese segmenter failed.
     #[error("{0}")]
-    Segmenter(SegmenterError),
+    Segmenter(#[from] SegmenterError),
     /// The Chinese segmenter failed.
     #[error("{0}")]
-    ZhSegmenter(SegmenterZhError),
+    ZhSegmenter(#[from] SegmenterZhError),
     /// The Chinese readings or the word grouping failed.
     #[error("{0}")]
-    Pinyin(PinyinError),
+    Pinyin(#[from] PinyinError),
     /// The English backend failed.
     #[error("{0}")]
-    English(EnglishError),
+    English(#[from] EnglishError),
     /// The sentence has numerals and the engine did not read them.
     ///
     /// [`tn::NoReader`] carries why: no engine was built — a caller that never
@@ -62,7 +63,7 @@ pub enum PipelineError {
     /// fix: a missing engine is one `prepare` away from working and is reported as
     /// such, and a failed one is nobody's to fix.
     #[error("{0}")]
-    Numerals(tn::NoReader),
+    Numerals(#[source] tn::NoReader),
 }
 
 impl PipelineError {
@@ -75,30 +76,6 @@ impl PipelineError {
             Self::English(error) => error.code(),
             Self::Numerals(_) => "numerals-unreadable",
         }
-    }
-}
-
-impl From<SegmenterError> for PipelineError {
-    fn from(error: SegmenterError) -> Self {
-        Self::Segmenter(error)
-    }
-}
-
-impl From<SegmenterZhError> for PipelineError {
-    fn from(error: SegmenterZhError) -> Self {
-        Self::ZhSegmenter(error)
-    }
-}
-
-impl From<PinyinError> for PipelineError {
-    fn from(error: PinyinError) -> Self {
-        Self::Pinyin(error)
-    }
-}
-
-impl From<EnglishError> for PipelineError {
-    fn from(error: EnglishError) -> Self {
-        Self::English(error)
     }
 }
 
@@ -148,6 +125,11 @@ pub struct Phonemized {
     pub spans: Option<Vec<PhonemeSpan>>,
 }
 
+/// One word's phonemes: the input range it came from (UTF-16, `None` when the
+/// rewrite made it untraceable) and its half-open character range in the part
+/// being pushed.
+type SpannedWord = (Option<(u32, u32)>, (usize, usize));
+
 /// What a pipeline has read so far, and what it had to leave out.
 ///
 /// All three pipelines accumulate the same two things in the same way. A Latin run
@@ -185,11 +167,7 @@ impl Accumulator {
     /// A word the pipeline could not trace to one input range contributes no
     /// entry, which is how a sentence loses its timings word by word instead of
     /// whole: the words around an unreadable run keep theirs.
-    fn push_words(
-        &mut self,
-        phonemes: String,
-        words: Vec<(Option<(u32, u32)>, (usize, usize))>,
-    ) {
+    fn push_words(&mut self, phonemes: String, words: Vec<SpannedWord>) {
         let base = self.phonemes_len;
         for (input, (phoneme_start, phoneme_end)) in words {
             let Some((char_start, char_end)) = input else {
@@ -268,14 +246,18 @@ impl Accumulator {
                         .filter_map(|mapped| *mapped)
                         .next()
                         .unwrap_or(length);
-                    (phoneme_end > phoneme_start).then(|| PhonemeSpan {
+                    (phoneme_end > phoneme_start).then_some(PhonemeSpan {
                         phoneme_start,
                         phoneme_end,
                         ..span
                     })
                 })
                 .collect();
-            if spans.is_empty() { None } else { Some(spans) }
+            if spans.is_empty() {
+                None
+            } else {
+                Some(spans)
+            }
         };
 
         Phonemized {
@@ -285,8 +267,6 @@ impl Accumulator {
         }
     }
 }
-
-
 
 /// Japanese text to IPA, for the v1.0 frontend.
 ///
@@ -374,16 +354,18 @@ pub fn phonemize_ja(
     let normalized = normalize_punctuation_spanned(folded);
     let punctuated = normalize_ja_punctuation_spanned(normalized);
     let with_numerals = read_numerals(punctuated.text(), tn::Lang::Ja, engine)?;
+    let tn_unchanged = with_numerals.text.as_ref() == punctuated.text();
 
     let mut accumulator = Accumulator::default();
     // `engine_ran` is the engine's own answer, not "an engine exists": a
     // Japanese sentence with no numeral in it never reaches the tagger
     // (`should_normalize`), and reporting that as "no path" was a warning on
-    // ordinary text.
+    // ordinary text. `tn_unchanged` is the comparison the warning needs; it is
+    // already here because `spell_digits_spanned` asks the same question.
     report_unread(
         &mut accumulator,
-        punctuated.text(),
         &with_numerals.text,
+        tn_unchanged,
         &with_numerals.text,
         with_numerals.engine_ran,
     );
@@ -394,7 +376,7 @@ pub fn phonemize_ja(
     // character (`SpannedText::aligned`), so the words it left verbatim stay
     // traceable and only the engine's own output loses its span.
     let spelled = spell_digits_spanned(
-        if with_numerals.text.as_ref() == punctuated.text() {
+        if tn_unchanged {
             punctuated
         } else {
             SpannedText::aligned(&punctuated, &with_numerals.text)
@@ -602,6 +584,7 @@ pub fn phonemize_en(
     let folded = canonical::fold_spanned(text, tn::Lang::En);
     let normalized = normalize_punctuation_spanned(folded);
     let with_numerals = read_numerals(normalized.text(), tn::Lang::En, engine)?;
+    let tn_unchanged = with_numerals.text.as_ref() == normalized.text();
 
     let mut accumulator = Accumulator::default();
     // English only enters the engine when its own cheap gate says so; a skip is
@@ -609,8 +592,8 @@ pub fn phonemize_en(
     // itself, so this is the gate's answer and not a second evaluation of it.
     report_unread(
         &mut accumulator,
-        normalized.text(),
         &with_numerals.text,
+        tn_unchanged,
         &with_numerals.text,
         with_numerals.engine_ran,
     );
@@ -619,7 +602,7 @@ pub fn phonemize_en(
     // character (`SpannedText::aligned`), so the words it left verbatim stay
     // traceable and only the engine's own output loses its span.
     let spelled = spell_digits_spanned(
-        if with_numerals.text.as_ref() == normalized.text() {
+        if tn_unchanged {
             normalized
         } else {
             SpannedText::aligned(&normalized, &with_numerals.text)
@@ -778,8 +761,22 @@ pub fn phonemize_zh(
     engine: Option<&WeTextNormalizer>,
 ) -> Result<Phonemized, PipelineError> {
     let folded = canonical::fold_spanned(text, tn::Lang::Zh);
-    let folded_text = folded.text().to_string();
-    let with_numerals = read_numerals(&folded_text, tn::Lang::Zh, engine)?;
+    // Read the numerals against the fold's own buffer rather than a copy of it.
+    // `read_numerals` borrows its input, and only one of its two answers borrows
+    // — the engine's answer is its own `String`. Materializing that here ends the
+    // borrow of `folded` before it moves into `aligned`, and costs nothing on the
+    // engine path. (This used to be an unconditional
+    // `folded.text().to_string()`: one whole-string allocation per Chinese
+    // sentence on the hot path, so that a `&str` would outlive its owner.)
+    let (numerals, engine_ran) = {
+        let with_numerals = read_numerals(folded.text(), tn::Lang::Zh, engine)?;
+        let numerals = match with_numerals.text {
+            Cow::Owned(text) => text,
+            Cow::Borrowed(text) => text.to_string(),
+        };
+        (numerals, with_numerals.engine_ran)
+    };
+    let tn_unchanged = numerals.as_str() == folded.text();
 
     // The fold is *here* and not in `full_to_half`, and the order is what decides
     // it: `map_punctuation` turns `，` into `. ` and `。` into `. ` because that is
@@ -792,10 +789,10 @@ pub fn phonemize_zh(
     // traceable and only the engine's own output loses its span. The alignment
     // is against the text the engine was given, and the punctuation map and the
     // width fold run on its output — the same order the plain pipeline has.
-    let aligned = if with_numerals.text.as_ref() == folded_text {
+    let aligned = if tn_unchanged {
         folded
     } else {
-        SpannedText::aligned(&folded, &with_numerals.text)
+        SpannedText::aligned(&folded, &numerals)
     };
     let normalized = zh_text::map_punctuation_spanned(aligned);
     let half_width = to_half_width_spanned(normalized);
@@ -806,10 +803,10 @@ pub fn phonemize_zh(
     // unread and only becomes an ASCII digit here.
     report_unread(
         &mut accumulator,
-        &folded_text,
-        &with_numerals.text,
+        &numerals,
+        tn_unchanged,
         half_width.text(),
-        with_numerals.engine_ran,
+        engine_ran,
     );
 
     let spelled = spell_digits_spanned(half_width, tn::Lang::Zh);
@@ -972,8 +969,8 @@ const UNREAD_SYMBOLS: &[char] = &[
 /// and saying so would put a warning on ordinary text.
 fn report_unread(
     accumulator: &mut Accumulator,
-    tn_input: &str,
     tn_output: &str,
+    tn_unchanged: bool,
     checked: &str,
     engine_ran: bool,
 ) {
@@ -989,8 +986,11 @@ fn report_unread(
     }
 
     let has_digit = checked.chars().any(|c| c.is_ascii_digit());
-    if engine_ran && tn_output == tn_input && (has_digit || !symbols.is_empty()) {
-        accumulator.warn(format!("tn-no-path: {}", snippet(tn_input)));
+    if engine_ran && tn_unchanged && (has_digit || !symbols.is_empty()) {
+        // `tn_output` is the engine's text; when the rewrite changed nothing it
+        // is the input too, so the snippet is the same one the caller used to
+        // pass separately.
+        accumulator.warn(format!("tn-no-path: {}", snippet(tn_output)));
     }
 }
 

@@ -133,6 +133,7 @@ export function ReadingTab({
   const voiceLabel = speaking
     ? ((cloudConfig ? voiceNames[cloudConfig.provider]?.[speaking] : undefined) ?? speaking)
     : null;
+  const percentRead = snapshot ? progressPercent(snapshot) : 0;
 
   return (
     <div class="stack">
@@ -255,12 +256,15 @@ export function ReadingTab({
             </p>
             <div
               class="progress"
-              role="img"
-              aria-label={t('panel.progress-label', { percent: progressPercent(snapshot) })}
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percentRead}
+              aria-label={t('panel.progress-label', { percent: percentRead })}
             >
-              <div class="progress-value" style={{ width: `${progressPercent(snapshot)}%` }} />
+              <div class="progress-value" style={{ width: `${percentRead}%` }} />
             </div>
-            <p class="muted">{t('panel.progress-text', { percent: progressPercent(snapshot) })}</p>
+            <p class="muted">{t('panel.progress-text', { percent: percentRead })}</p>
           </>
         ) : (
           <p class="muted">{t('panel.nothing-reading')}</p>

@@ -6,6 +6,7 @@ import {
   formatProviderError,
   isAbortError,
   isProviderError,
+  mapHttpError,
   messageFromBody,
   networkError,
   ProviderError,
@@ -138,6 +139,62 @@ describe('readBodyText', () => {
     } as unknown as Response;
 
     await expect(readBodyText(response)).resolves.toBe('');
+  });
+});
+
+describe('mapHttpError details', () => {
+  const mapping = { readCode: () => undefined, mapCode: () => undefined };
+
+  it('keeps the status and the service code for triage', () => {
+    const error = mapHttpError(400, '{"code":"BadRequest"}', mapping);
+
+    expect(error.details).toMatchObject({ status: 400, code: undefined });
+  });
+
+  it('truncates an over-long body instead of keeping megabytes of HTML', () => {
+    const body = `{"message":"${'x'.repeat(20_000)}"}`;
+    const error = mapHttpError(502, body, mapping);
+    const kept = (error.details as { body?: string }).body ?? '';
+
+    expect(kept.length).toBeLessThan(body.length);
+    expect(kept.length).toBeLessThanOrEqual(2_048);
+    expect(kept.endsWith('…')).toBe(true);
+  });
+
+  it('redacts credentials a gateway echoed back in the body', () => {
+    const body = JSON.stringify({
+      message: 'bad request',
+      authorization: 'Bearer sk-live-secret',
+      api_key: 'key-123',
+      token: 'tok-456',
+      request_id: 'req-789',
+    });
+    const error = mapHttpError(401, body, mapping);
+    const kept = (error.details as { body?: string }).body ?? '';
+
+    expect(kept).toContain('bad request');
+    expect(kept).toContain('req-789');
+    expect(kept).not.toContain('sk-live-secret');
+    expect(kept).not.toContain('key-123');
+    expect(kept).not.toContain('tok-456');
+  });
+
+  it('redacts a Bearer string in plain-text prose too', () => {
+    const error = mapHttpError(403, 'upstream said: Authorization: Bearer abc.def.ghi', mapping);
+    const kept = (error.details as { body?: string }).body ?? '';
+
+    expect(kept).not.toContain('abc.def.ghi');
+    expect(kept).toContain('Authorization');
+  });
+
+  it('redacts header lines a gateway echoed back as text', () => {
+    const body = 'GET /v1/audio/speech\nAuthorization: Bearer sk-live\nX-Api-Key: abc123\n';
+    const error = mapHttpError(502, body, mapping);
+    const kept = (error.details as { body?: string }).body ?? '';
+
+    expect(kept).toContain('GET /v1/audio/speech');
+    expect(kept).not.toContain('sk-live');
+    expect(kept).not.toContain('abc123');
   });
 });
 

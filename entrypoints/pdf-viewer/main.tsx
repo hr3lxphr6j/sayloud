@@ -295,7 +295,10 @@ function start(): void {
   const intercepted = parseInterceptedUrl(location.hash);
   if (intercepted !== null) {
     show('opening');
-    void openIntercepted(intercepted);
+    void openIntercepted(intercepted).catch((error: unknown) => {
+      console.error('[SayLoud] cannot open the intercepted pdf', error);
+      show('missing');
+    });
     return;
   }
   // A `#url=` that did not parse is a redirect we cannot follow, not a
@@ -321,7 +324,10 @@ function start(): void {
       return;
     }
     await openBytes(bytes, DEFAULT_DOCUMENT_NAME);
-  })();
+  })().catch((error: unknown) => {
+    console.error('[SayLoud] cannot open the staged pdf', error);
+    show('missing');
+  });
 }
 
 /**
@@ -450,7 +456,12 @@ function drawViewer(): void {
 
 function handleRegistry(next: PluginRegistry | null): void {
   registry = next;
-  if (next) void openPending(generation);
+  if (next) {
+    void openPending(generation).catch((error: unknown) => {
+      console.error('[SayLoud] cannot open the pending pdf', error);
+      show('missing');
+    });
+  }
 }
 
 function handleViewerApi(api: ViewerApi | null): void {
@@ -691,7 +702,9 @@ function syncDoc(): void {
   if (!session.announced && !session.starting) {
     if (next.sentences.length > 0) {
       show('ready');
-      void startReader();
+      void startReader().catch((error: unknown) => {
+        console.error('[SayLoud] cannot start the reader', error);
+      });
     } else if (session.commitCursor >= session.pageCount && session.pageCount > 0) {
       show('empty');
     }
@@ -744,7 +757,11 @@ async function startReader(): Promise<void> {
       controller={session.controller}
       settings={settings}
       host={host}
-      onOpenSettings={() => void browser.runtime.openOptionsPage()}
+      onOpenSettings={() => {
+        void browser.runtime.openOptionsPage().catch((error: unknown) => {
+          console.warn('[SayLoud] cannot open the settings page', error);
+        });
+      }}
       onClose={closeReader}
     />,
     host

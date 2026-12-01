@@ -18,7 +18,7 @@
 import { createPluginRegistration, type PluginRegistry } from '@embedpdf/core';
 import { EmbedPDF, useDocumentState } from '@embedpdf/core/preact';
 import type { PdfBookmarkObject, PdfPageObject, PdfTextRectObject } from '@embedpdf/models';
-import { calculateDegree } from '@embedpdf/models';
+import { calculateDegree, TaskAbortedError } from '@embedpdf/models';
 import { BookmarkPluginPackage, useBookmarkCapability } from '@embedpdf/plugin-bookmark/preact';
 import {
   DocumentContent,
@@ -46,9 +46,10 @@ import {
 import { Viewport, ViewportPluginPackage } from '@embedpdf/plugin-viewport/preact';
 import { useZoom, ZoomMode, ZoomPluginPackage } from '@embedpdf/plugin-zoom/preact';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useTabList } from '~/entrypoints/sidepanel/ui/tab-list';
 import { buildEmbedBlocks, type EmbedBlock } from '~/lib/pdf/embed/blocks';
 import { type EmbedEngine, pageTextRects } from '~/lib/pdf/embed/document';
-import { useSidebarResize } from './sidebar-resize';
+import { SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, useSidebarResize } from './sidebar-resize';
 
 /** What the page's chrome needs from the embedding tree. */
 export interface ViewerApi {
@@ -289,7 +290,16 @@ function ViewerController({
           behavior: 'smooth',
         }),
       search: (query: string) => {
-        void searchScope.searchAllPages(query);
+        // `searchAllPages` hands back a PdfTask, not a promise; converting it
+        // here is what lets a failed search be reported instead of dropped.
+        void searchScope
+          .searchAllPages(query)
+          .toPromise()
+          .catch((error: unknown) => {
+            // A newer query aborts the older search; that is not a failure.
+            if (error instanceof TaskAbortedError) return;
+            console.error('[SayLoud] cannot search the pdf', error);
+          });
       },
       nextMatch: () => {
         searchScope.nextResult();
@@ -337,17 +347,30 @@ export interface SidebarLabels {
   pages: string;
   contents: string;
   empty: string;
+  /** What the resize handle is called, for the separator's accessible name. */
+  resize: string;
 }
+
+/** The sidebar's two views, in the order its tab list shows them. */
+const SIDEBAR_TABS = ['pages', 'contents'] as const;
+type SidebarTab = (typeof SIDEBAR_TABS)[number];
 
 /** The thumbnail/outline rail to the left of the pages. */
 function PdfSidebar({ documentId, labels }: { documentId: string; labels: SidebarLabels }) {
-  const [tab, setTab] = useState<'pages' | 'contents'>('pages');
+  const [tab, setTab] = useState<SidebarTab>('pages');
   // The drag lives in its own hook: the listeners and the body styles it owns
   // are cleaned up on unmount, which matters because hiding the sidebar with
   // the toolbar's toggle unmounts this component. See `sidebar-resize.ts`.
   const resize = useSidebarResize();
   const scroll = useScroll(documentId);
   const currentPage = scroll.state.currentPage;
+  const tabList = useTabList({
+    selected: SIDEBAR_TABS.indexOf(tab),
+    select: (index) => {
+      const next = SIDEBAR_TABS[index];
+      if (next) setTab(next);
+    },
+  });
 
   const goTo = (pageNumber: number): void => {
     scroll.provides?.scrollToPage({ pageNumber, behavior: 'smooth' });
@@ -358,32 +381,41 @@ function PdfSidebar({ documentId, labels }: { documentId: string; labels: Sideba
       class="pdf-sidebar"
       style={{ width: `${resize.width}px`, flex: `0 0 ${resize.width}px` }}
     >
+      {/*
+        A separator, not just a strip: it controls the sidebar's width, and a
+        pointer is not the only way to change it. `<hr>` already carries the
+        implicit separator role; making it focusable and giving it the value
+        attributes turns it into the widget variant. The arrow keys use the
+        same bounds the drag does.
+      */}
       <hr
         class="pdf-sidebar-resizer"
         aria-orientation="vertical"
+        aria-label={labels.resize}
+        aria-valuemin={SIDEBAR_MIN_WIDTH}
+        aria-valuemax={SIDEBAR_MAX_WIDTH}
+        aria-valuenow={resize.width}
+        tabIndex={0}
         onPointerDown={resize.onPointerDown}
         onPointerMove={resize.onPointerMove}
         onPointerUp={resize.onPointerUp}
         onPointerCancel={resize.onPointerUp}
         onLostPointerCapture={resize.onPointerUp}
+        onKeyDown={resize.onKeyDown}
       />
-      <div class="pdf-sidebar-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'pages'}
-          onClick={() => setTab('pages')}
-        >
-          {labels.pages}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'contents'}
-          onClick={() => setTab('contents')}
-        >
-          {labels.contents}
-        </button>
+      <div class="pdf-sidebar-tabs" role="tablist" onKeyDown={tabList.onKeyDown}>
+        {SIDEBAR_TABS.map((id, index) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            tabIndex={tabList.tabIndex(index)}
+            onClick={() => setTab(id)}
+          >
+            {labels[id]}
+          </button>
+        ))}
       </div>
       {tab === 'pages' ? (
         <ThumbnailsPane documentId={documentId} class="pdf-thumbs-pane">

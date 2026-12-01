@@ -19,6 +19,8 @@
  * Every message is validated before use, the same as the kokoro worker's
  * channel, and for the same reason.
  */
+
+import { isProviderErrorCode } from '../providers/error-codes';
 import type { ProviderErrorCode } from '../providers/errors';
 import { isDictionaryLoadError } from './phonemize-dict';
 import type { PhonemeSpan } from './phonemize-rust';
@@ -136,13 +138,33 @@ export function isPhonemizeWorkerReply(value: unknown): value is PhonemizeWorker
         typeof message.phonemes === 'string' &&
         (message.warnings === undefined ||
           (Array.isArray(message.warnings) &&
-            message.warnings.every((warning) => typeof warning === 'string')))
+            message.warnings.every((warning) => typeof warning === 'string'))) &&
+        // The spans are mapped onto sentence offsets by the coordinator, so a
+        // malformed one would be arithmetic on `undefined` there.
+        (message.spans === undefined ||
+          (Array.isArray(message.spans) && message.spans.every(isSpan)))
       );
     case 'error':
-      return typeof message.code === 'string' && typeof message.message === 'string';
+      return isProviderErrorCode(message.code) && typeof message.message === 'string';
     default:
       return true;
   }
+}
+
+/** True for one span of phonemes traced back to characters of the input. */
+function isSpan(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const span = value as Record<string, unknown>;
+  return (
+    isFiniteNumber(span.charStart) &&
+    isFiniteNumber(span.charEnd) &&
+    isFiniteNumber(span.phonemeStart) &&
+    isFiniteNumber(span.phonemeEnd)
+  );
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
 }
 
 /**

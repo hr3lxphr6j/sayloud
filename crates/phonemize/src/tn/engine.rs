@@ -1,6 +1,6 @@
 //! Text normalization, through the vendored WeText engine.
 //!
-//! The engine itself is [`crate::tn::wetext`]; this module is the seam
+//! The engine itself is the `wetext` module; this module is the seam
 //! between it and the dictionary protocol — it turns the FSTs the registry holds
 //! into the [`Normalizer`] a pipeline runs, and it is where the design decisions
 //! about that live.
@@ -108,7 +108,7 @@ use super::wetext::{warm_contractions, Language, Normalizer, NormalizerConfig, W
 ///
 /// The two names are the strings upstream would have joined to its FST
 /// directory, kept because they are what the normalizer asks for internally —
-/// see [`crate::tn::wetext::Normalizer`]. The language is what decides
+/// see [`crate::tn::Normalizer`]. The language is what decides
 /// which pair of those names the configuration looks up.
 type Grammar<'a> = (Language, &'a str, &'a str);
 

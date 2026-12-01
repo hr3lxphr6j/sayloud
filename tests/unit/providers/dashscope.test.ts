@@ -10,7 +10,7 @@ import {
 } from '~/lib/providers/dashscope';
 import { isProviderError } from '~/lib/providers/errors';
 import type { DashscopeConfig, ProviderConfig } from '~/lib/providers/types';
-import { base64Of, server, useMswServer } from './server';
+import { base64Of, brokenBodyResponse, server, useMswServer } from './server';
 
 useMswServer();
 
@@ -759,6 +759,19 @@ describe('error mapping', () => {
     await expect(
       provider.synthesize({ text: '你好', voiceId: 'longanyang', signal }, config())
     ).rejects.toMatchObject({ code: 'network-error' });
+  });
+
+  it('classifies a stream that dies mid-read as network-error', async () => {
+    // A proxy can answer 200 and then drop the connection while the SSE body
+    // is being read; that belongs with the other transport failures.
+    vi.stubGlobal('fetch', async () => brokenBodyResponse('text/event-stream'));
+    try {
+      await expect(
+        provider.synthesize({ text: '你好', voiceId: 'longanyang', signal }, config())
+      ).rejects.toMatchObject({ name: 'ProviderError', code: 'network-error' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

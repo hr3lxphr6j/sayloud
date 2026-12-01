@@ -21,7 +21,7 @@ use std::io::Read;
 
 use ruzstd::decoding::StreamingDecoder;
 
-use crate::vocab::{KOKORO_V1, KOKORO_V11_ZH};
+use crate::vocab::Vocab;
 
 /// The zstd frame magic number (RFC 8878 §3.1.1), as it appears on the wire.
 pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -127,15 +127,19 @@ pub const WETEXT_ZH_TN_TRADITIONAL_TO_SIMPLE: &str = "wetext-zh-tn-traditional-t
 
 /// What each vocabulary can speak.
 ///
-/// The name is the model's ([`KOKORO_V1`], [`KOKORO_V11_ZH`], owned by
+/// The name is the model's ([`crate::vocab::KOKORO_V1`], [`crate::vocab::KOKORO_V11_ZH`], owned by
 /// [`crate::vocab`]) and the two do not cover the same languages: v1.1-zh has no
 /// Japanese pipeline at all, so a Japanese voice on that model has to fail loudly
 /// rather than phonemize into characters its tokenizer drops.
 pub fn supported_languages(vocab: &str) -> Option<&'static [&'static str]> {
+    crate::vocab::Vocab::for_id(vocab).map(supported_languages_vocab)
+}
+
+/// [`supported_languages`] for a vocabulary that has already been resolved.
+fn supported_languages_vocab(vocab: Vocab) -> &'static [&'static str] {
     match vocab {
-        KOKORO_V1 => Some(&["zh", "ja", "en"]),
-        KOKORO_V11_ZH => Some(&["zh", "en"]),
-        _ => None,
+        Vocab::V1_0 => &["zh", "ja", "en"],
+        Vocab::V1_1_ZH => &["zh", "en"],
     }
 }
 
@@ -245,14 +249,26 @@ fn primary_subtag(lang: &str) -> &str {
 /// the language tag is compared without a lowercase copy, which is what keeps this
 /// off the heap on every phonemize request.
 pub fn check_supported(vocab: &str, lang: &str) -> Result<Language, DictionaryError> {
-    let languages = supported_languages(vocab).ok_or_else(|| DictionaryError::UnknownVocab {
+    let vocab = Vocab::for_id(vocab).ok_or_else(|| DictionaryError::UnknownVocab {
         vocab: vocab.to_string(),
     })?;
+
+    check_supported_vocab(vocab, lang)
+}
+
+/// [`check_supported`] for a vocabulary that has already been resolved.
+///
+/// The pipeline resolves the id once, before the language check, and passes the
+/// answer here: `PhonemizeError::Dictionary(UnknownVocab)` is the same error
+/// either way, and a second string match on every phonemize call was one match
+/// more than the question needs.
+pub(crate) fn check_supported_vocab(vocab: Vocab, lang: &str) -> Result<Language, DictionaryError> {
+    let languages = supported_languages_vocab(vocab);
 
     Language::from_tag(primary_subtag(lang))
         .filter(|language| languages.contains(&language.tag()))
         .ok_or_else(|| DictionaryError::UnsupportedLanguage {
-            vocab: vocab.to_string(),
+            vocab: vocab.name().to_string(),
             lang: lang.to_string(),
         })
 }
@@ -271,17 +287,22 @@ pub fn dictionary_names(vocab: &str, lang: &str) -> Result<Vec<String>, Dictiona
 ///
 /// Each variant has a stable [`code`](Self::code) so the JavaScript wrapper can
 /// classify the failure without parsing the message, which is free to change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DictionaryError {
     /// The vocabulary name is not one this build knows.
+    #[error("{}: {vocab:?} is not a vocabulary this build knows", self.code())]
     UnknownVocab { vocab: String },
     /// The vocabulary exists but has no pipeline for this language.
+    #[error("{}: {vocab} has no pipeline for {lang:?}", self.code())]
     UnsupportedLanguage { vocab: String, lang: String },
     /// `load` was called with a name `declare_required` never returned.
+    #[error("{}: {name:?} was never required{tail}", self.code(), tail = declared_suffix(.declared))]
     UnknownDictionary { name: String, declared: Vec<String> },
     /// The bytes are not a zstd frame at all.
+    #[error("{}: {name:?} is not a zstd frame{tail}", self.code(), tail = leading_bytes(.leading))]
     NotZstd { name: String, leading: Vec<u8> },
     /// A zstd frame that does not survive decoding.
+    #[error("{}: {name:?} could not be decompressed: {detail}", self.code())]
     Decompress { name: String, detail: String },
     /// A frame that would decompress to more than the asset's ceiling.
     ///
@@ -291,8 +312,13 @@ pub enum DictionaryError {
     /// failure from the caller's side, and it keeps that code: the JavaScript
     /// side's reason table lists the codes it knows (`lib/models/phonemize-dict.ts`)
     /// and a new string would degrade to `unknown` there.
+    #[error(
+        "{}: {name:?} would decompress to {size} bytes, above its {limit} byte limit",
+        self.code()
+    )]
     TooLarge { name: String, size: u64, limit: u64 },
     /// `finish` was called before every required dictionary had arrived.
+    #[error("{}: no bytes arrived for {list}", self.code(), list = .names.join(", "))]
     Missing { names: Vec<String> },
 }
 
@@ -311,54 +337,27 @@ impl DictionaryError {
     }
 }
 
-impl std::fmt::Display for DictionaryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: ", self.code())?;
-        match self {
-            Self::UnknownVocab { vocab } => {
-                write!(f, "{vocab:?} is not a vocabulary this build knows")
-            }
-            Self::UnsupportedLanguage { vocab, lang } => {
-                write!(f, "{vocab} has no pipeline for {lang:?}")
-            }
-            Self::UnknownDictionary { name, declared } => {
-                write!(f, "{name:?} was never required")?;
-                if declared.is_empty() {
-                    write!(f, " (nothing has been)")
-                } else {
-                    write!(f, "; expected one of: {}", declared.join(", "))
-                }
-            }
-            Self::NotZstd { name, leading } => {
-                // The leading bytes are in the message on purpose: "not zstd"
-                // does not say whether the file was gzip, plain text or an error
-                // page, and the first four bytes usually do.
-                write!(f, "{name:?} is not a zstd frame")?;
-                if leading.is_empty() {
-                    write!(f, " (it is empty)")
-                } else {
-                    let hex: Vec<String> =
-                        leading.iter().map(|byte| format!("{byte:02x}")).collect();
-                    write!(f, " (it starts with {})", hex.join(" "))
-                }
-            }
-            Self::Decompress { name, detail } => {
-                write!(f, "{name:?} could not be decompressed: {detail}")
-            }
-            Self::TooLarge { name, size, limit } => {
-                write!(
-                    f,
-                    "{name:?} would decompress to {size} bytes, above its {limit} byte limit"
-                )
-            }
-            Self::Missing { names } => {
-                write!(f, "no bytes arrived for {}", names.join(", "))
-            }
-        }
+/// The tail of `UnknownDictionary`'s message: what was expected instead.
+fn declared_suffix(declared: &[String]) -> String {
+    if declared.is_empty() {
+        " (nothing has been)".to_string()
+    } else {
+        format!("; expected one of: {}", declared.join(", "))
     }
 }
 
-impl std::error::Error for DictionaryError {}
+/// The tail of `NotZstd`'s message: the bytes as hex, or that there were none.
+///
+/// The leading bytes are in the message on purpose: "not zstd" does not say
+/// whether the file was gzip, plain text or an error page, and the first four
+/// bytes usually do.
+fn leading_bytes(leading: &[u8]) -> String {
+    if leading.is_empty() {
+        return " (it is empty)".to_string();
+    }
+    let hex: Vec<String> = leading.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(" (it starts with {})", hex.join(" "))
+}
 
 /// Which dictionaries have been asked for, and which have arrived.
 ///
@@ -459,7 +458,8 @@ impl DictionaryRegistry {
         }
 
         let decompressed = decompress(name, compressed)?;
-        self.loaded.insert(name.to_string(), Slot::Bytes(decompressed));
+        self.loaded
+            .insert(name.to_string(), Slot::Bytes(decompressed));
         Ok(())
     }
 
@@ -685,4 +685,3 @@ mod tests {
         assert!(message.contains("268435456"), "{message}");
     }
 }
-

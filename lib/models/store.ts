@@ -349,6 +349,10 @@ export class ModelStore {
     voiceIds: readonly string[],
     options: DownloadOptions = {}
   ): Promise<VoiceDownloadReport> {
+    // Nothing to fetch: return before resolving (and probing) a source, and do
+    // not touch the remembered host — nothing was downloaded from it.
+    if (voiceIds.length === 0) return { downloaded: [], failed: [] };
+
     const source = await this.resolveSource(model);
     const totalBytes = voiceIds.length * VOICE_FILE_BYTES;
     const fetched = new Map<string, number>();
@@ -397,7 +401,10 @@ export class ModelStore {
       }
     );
 
-    await this.rememberHost(source.host);
+    // Only a batch that actually produced a voice says anything about the
+    // source: a run where every file failed (or that never ran) must not pin
+    // the next `auto` download to a host that has not been proven to work.
+    if (downloaded.length > 0) await this.rememberHost(source.host);
     return { downloaded, failed };
   }
 

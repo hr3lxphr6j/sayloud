@@ -57,12 +57,16 @@ fn allows_the_two_combining_marks_the_tokenizer_strips() {
 }
 
 #[test]
-fn allows_whitespace() {
+fn allows_the_word_separator_space() {
     // Word boundaries are spaces in v1.0 and slashes in v1.1-zh, and the
-    // collapse at the end of a pipeline leaves neither leading nor trailing —
-    // but a tab or a newline in the middle must not be reported as a phoneme the
-    // model does not have.
-    validate_phonemes("ni↓ \txau↓\n", Vocab::V1_0).expect("whitespace is not a phoneme");
+    // collapse at the end of a pipeline leaves neither leading nor trailing.
+    // The separator is U+0020 exactly: a tab or a newline in the middle is not
+    // a phoneme the tokenizer keeps, and the collapse is what turns it into a
+    // space before this check sees it.
+    validate_phonemes("ni↓ xau↓", Vocab::V1_0).expect("the ASCII space is the separator");
+    let error = validate_phonemes("ni↓ \txau↓\n", Vocab::V1_0)
+        .expect_err("a tab and a newline are not the separator");
+    assert_eq!(error.characters, ['\t', '\n']);
 }
 
 #[test]

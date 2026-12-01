@@ -262,6 +262,7 @@ export const zh: Record<MessageKey, string> = {
   'pdf.sidebar.contents': '目录',
   'pdf.sidebar.empty': '这份 PDF 没有目录',
   'pdf.sidebar.toggle': '切换缩略图侧边栏',
+  'pdf.sidebar.resize': '调整侧边栏宽度',
   'pdf.download': '下载 PDF',
   'pdf.fit-width': '适合页面宽度',
   'pdf.page.previous': '上一页',

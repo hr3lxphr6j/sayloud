@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ReadingTab } from '~/entrypoints/sidepanel/ReadingTab';
 import type { ModelAdmin } from '~/entrypoints/sidepanel/use-models';
 import type { LocalStorageArea } from '~/lib/config-store';
+import type { SessionSnapshot } from '~/lib/protocol';
 import { ProviderError } from '~/lib/providers/errors';
 import type { AdapterProviderId } from '~/lib/providers/registry';
 import type { Provider, ProviderConfig } from '~/lib/providers/types';
@@ -180,6 +181,33 @@ describe('the voice card', () => {
       screen.queryByText('No provider is configured. Open Settings to choose one.')
     ).toBeNull();
     expect(screen.getByRole('button', { name: 'Configure a service' })).toBeTruthy();
+  });
+});
+
+describe('the session card', () => {
+  it('reports reading progress as a progress bar, not an image', async () => {
+    const snapshot: SessionSnapshot = {
+      tabId: 7,
+      docId: 'doc-1',
+      sentenceCount: 10,
+      charsTotal: 1000,
+      index: 3,
+      resumeOffset: 0,
+      voice: 'longxiaochun',
+      rate: 1,
+      charsRead: 250,
+    };
+    const session = {
+      subscribe: () => () => {},
+      load: async () => snapshot,
+    } as unknown as SessionWatch;
+
+    await renderTab({ session });
+
+    const bar = await screen.findByRole('progressbar');
+    expect(bar.getAttribute('aria-valuenow')).toBe('25');
+    expect(bar.getAttribute('aria-valuemin')).toBe('0');
+    expect(bar.getAttribute('aria-valuemax')).toBe('100');
   });
 });
 

@@ -7,7 +7,7 @@
  * What is observable — and asserted here — is that the body is put back the way
  * it was, whether the drag ends with a release or with the sidebar going away.
  */
-import { fireEvent, render } from '@testing-library/preact';
+import { fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   clampSidebarWidth,
@@ -24,10 +24,16 @@ function Handle() {
     <hr
       data-testid="handle"
       data-width={resize.width}
+      aria-orientation="vertical"
+      aria-valuemin={SIDEBAR_MIN_WIDTH}
+      aria-valuemax={SIDEBAR_MAX_WIDTH}
+      aria-valuenow={resize.width}
+      tabIndex={0}
       onPointerDown={resize.onPointerDown}
       onPointerMove={resize.onPointerMove}
       onPointerUp={resize.onPointerUp}
       onLostPointerCapture={resize.onPointerUp}
+      onKeyDown={resize.onKeyDown}
     />
   );
 }
@@ -117,5 +123,40 @@ describe('useSidebarResize', () => {
 
     expect(document.body.style.cursor).toBe('');
     expect(document.body.style.userSelect).toBe('');
+  });
+
+  it('is a separator that reports the width it controls', () => {
+    const { getByTestId } = render(<Handle />);
+    const handle = getByTestId('handle');
+
+    // The role comes from the element itself; an explicit `role` on `<hr>` is
+    // redundant and biome is right to say so.
+    expect(screen.getByRole('separator')).toBe(handle);
+    expect(handle.getAttribute('aria-orientation')).toBe('vertical');
+    expect(handle.getAttribute('aria-valuemin')).toBe(String(SIDEBAR_MIN_WIDTH));
+    expect(handle.getAttribute('aria-valuemax')).toBe(String(SIDEBAR_MAX_WIDTH));
+    expect(handle.getAttribute('aria-valuenow')).toBe(String(SIDEBAR_DEFAULT_WIDTH));
+    // Keyboard users need a stop to reach the separator at all.
+    expect(handle.getAttribute('tabindex')).toBe('0');
+  });
+
+  it('resizes with the arrow keys, clamped like a drag', () => {
+    const { getByTestId } = render(<Handle />);
+    const handle = getByTestId('handle');
+
+    fireEvent.keyDown(handle, { key: 'ArrowRight' });
+    expect(width(handle)).toBe(SIDEBAR_DEFAULT_WIDTH + 10);
+    expect(handle.getAttribute('aria-valuenow')).toBe(String(SIDEBAR_DEFAULT_WIDTH + 10));
+
+    fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+    fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+    expect(width(handle)).toBe(SIDEBAR_DEFAULT_WIDTH - 10);
+
+    // The same bounds the pointer cannot cross.
+    for (let step = 0; step < 40; step += 1) fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+    expect(width(handle)).toBe(SIDEBAR_MIN_WIDTH);
+
+    for (let step = 0; step < 40; step += 1) fireEvent.keyDown(handle, { key: 'ArrowRight' });
+    expect(width(handle)).toBe(SIDEBAR_MAX_WIDTH);
   });
 });

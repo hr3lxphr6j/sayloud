@@ -21,7 +21,10 @@ fn check(sentence: &str, phonemes: &str, spans: &[PhonemeSpan]) {
     let mut previous_end = 0;
     for span in spans {
         assert!(span.char_start < span.char_end, "{sentence:?}: {span:?}");
-        assert!(span.phoneme_start < span.phoneme_end, "{sentence:?}: {span:?}");
+        assert!(
+            span.phoneme_start < span.phoneme_end,
+            "{sentence:?}: {span:?}"
+        );
         assert!(
             span.phoneme_start >= previous_end,
             "{sentence:?}: spans overlap or go backwards: {span:?}"
@@ -102,13 +105,17 @@ fn a_sentence_the_engine_rewrote_keeps_the_words_it_left_alone() {
     let result = phonemizer
         .phonemize_with(sentence, &english_options())
         .expect("phonemizes");
-    let spans = result.spans.expect("the words around the number are traceable");
+    let spans = result
+        .spans
+        .expect("the words around the number are traceable");
     check(sentence, &result.phonemes, &spans);
 
     // `3` is character 7; no span may cover it, and the words on both sides
     // of it are covered.
     assert!(
-        spans.iter().all(|span| !(span.char_start <= 7 && 7 < span.char_end)),
+        spans
+            .iter()
+            .all(|span| !(span.char_start <= 7 && 7 < span.char_end)),
         "{spans:?}"
     );
     assert!(spans.iter().any(|span| span.char_end <= 7), "{spans:?}");
@@ -240,7 +247,9 @@ fn a_chinese_sentence_the_engine_rewrote_keeps_the_words_it_left_alone() {
     let result = phonemizer
         .phonemize_with(sentence, &chinese_options())
         .expect("phonemizes");
-    let spans = result.spans.expect("the words around the number are traceable");
+    let spans = result
+        .spans
+        .expect("the words around the number are traceable");
     check(sentence, &result.phonemes, &spans);
     // `10,000,000` is characters 2..12; no span may cover any of it.
     assert!(
@@ -288,7 +297,9 @@ fn a_japanese_sentence_the_engine_rewrote_keeps_the_words_it_left_alone() {
     let result = phonemizer
         .phonemize_with(sentence, &japanese_options())
         .expect("phonemizes");
-    let spans = result.spans.expect("the tokens after the numeral are traceable");
+    let spans = result
+        .spans
+        .expect("the tokens after the numeral are traceable");
     check(sentence, &result.phonemes, &spans);
     assert!(spans.iter().all(|span| span.char_start >= 1), "{spans:?}");
     assert!(spans.iter().any(|span| span.char_start == 1), "{spans:?}");

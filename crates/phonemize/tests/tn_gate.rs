@@ -32,7 +32,7 @@ use phonemize::pipeline::phonemize_en;
 use phonemize::text::normalize_punctuation;
 use phonemize::tn;
 use phonemize::tn::needs_normalization;
-use phonemize::tn::wetext::{FstTextNormalizer, Normalizer};
+use phonemize::tn::{FstTextNormalizer, Normalizer};
 
 /// The corpus, as `(text, why it is here)`.
 ///

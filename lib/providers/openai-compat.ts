@@ -15,6 +15,7 @@
  * `config.voices`.
  */
 
+import { isLoopbackUrl } from '../loopback';
 import { alignTimings, maxEndMs } from './align-timings';
 import {
   isAbortError,
@@ -28,6 +29,7 @@ import {
   isRecord,
   normalizeBaseUrl,
   readArray,
+  readBytesBody,
   readFirstString,
   readJsonBody,
   readRecord,
@@ -91,17 +93,8 @@ const ERROR_CODES: Record<string, ProviderErrorCode> = {
 
 /** True when the server is on this machine. */
 export function isLocalServer(baseUrl: string): boolean {
-  try {
-    const { hostname } = new URL(baseUrl);
-    return (
-      hostname === 'localhost' ||
-      hostname === '127.0.0.1' ||
-      hostname === '::1' ||
-      hostname.endsWith('.localhost')
-    );
-  } catch {
-    return false;
-  }
+  // The whole loopback set, not just two spellings of it: see `lib/loopback`.
+  return isLoopbackUrl(baseUrl);
 }
 
 /** Map a server error code to a unified one, or `undefined` if unknown. */
@@ -232,7 +225,7 @@ export class OpenAiCompatProvider implements Provider {
       );
     }
 
-    const audio = await response.arrayBuffer();
+    const audio = await readBytesBody(response, 'could not read the audio response');
     if (audio.byteLength === 0) {
       throw new ProviderError('unknown', 'server returned empty audio');
     }
@@ -267,15 +260,31 @@ export class OpenAiCompatProvider implements Provider {
   }
 }
 
-/** `Authorization` plus the caller's extra headers, when a key is configured. */
+/**
+ * `Authorization` plus the caller's extra headers, when a key is configured.
+ *
+ * The key field is the credential this extension owns, so it is written last:
+ * an extra header copied from a gateway's docs — a stale token, or one the
+ * gateway echoes — must not replace it. Header names are case-insensitive, so
+ * a differently spelled `authorization` is dropped rather than duplicated:
+ * `fetch` would send both and the server would pick one of them.
+ *
+ * With no key configured there is nothing to override, and an extra
+ * `Authorization` line is then the credential itself (a gateway with its own
+ * auth scheme); it is passed through untouched.
+ */
 function authHeaders(
   apiKey: string | undefined,
   extra: Record<string, string> | undefined
 ): Record<string, string> {
-  return {
-    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-    ...extra,
-  };
+  const headers: Record<string, string> = { ...extra };
+  if (!apiKey) return headers;
+
+  for (const name of Object.keys(headers)) {
+    if (name.toLowerCase() === 'authorization') delete headers[name];
+  }
+  headers.Authorization = `Bearer ${apiKey}`;
+  return headers;
 }
 
 /**

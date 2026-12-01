@@ -3,7 +3,7 @@ import { CONFIG_KEY, type LocalStorageArea, SELECTED_VOICES_KEY } from '~/lib/co
 import { createApp, type OffscreenDeps } from '~/lib/container';
 import type { OffscreenCommand, SynthesizeReply } from '~/lib/offscreen-protocol';
 import type { EngineEvent } from '~/lib/protocol';
-import { DEFAULT_SETTINGS, SETTINGS_KEY } from '~/lib/settings-store';
+import { DEFAULT_SETTINGS, SETTINGS_KEY, type Settings } from '~/lib/settings-store';
 import type { SessionStorageArea } from '~/lib/snapshot-store';
 import type { TtsApi, TtsSpeakOptions, TtsVoiceLike } from '~/lib/speaker';
 
@@ -98,6 +98,27 @@ function fakeOffscreen(reply: SynthesizeReply = { durationMs: 1000, hasTimings: 
 
 const CLOUD_CONFIG = { provider: 'dashscope' as const, apiKey: 'k', model: 'cosyvoice-v3' };
 
+/** The storage-change channel the settings store listens on. */
+function fakeChanges() {
+  const listeners = new Set<(changes: Record<string, unknown>, areaName: string) => void>();
+  return {
+    api: {
+      addListener: (listener: (changes: Record<string, unknown>, areaName: string) => void) => {
+        listeners.add(listener);
+      },
+      removeListener: (listener: (changes: Record<string, unknown>, areaName: string) => void) => {
+        listeners.delete(listener);
+      },
+    },
+    /** Deliver a saved settings value, as `chrome.storage.onChanged` would. */
+    deliver: (next: Settings): void => {
+      for (const listener of [...listeners]) {
+        listener({ [SETTINGS_KEY]: { newValue: next } }, 'local');
+      }
+    },
+  };
+}
+
 /** Commands and reads settle in a microtask; the tests wait for that turn. */
 function tick(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -145,6 +166,87 @@ describe('createApp', () => {
     await app.ready;
 
     expect(ready).toBe(true);
+  });
+
+  it('reports the saved settings before it is ready', async () => {
+    // The engine's volume and rate come from the hook, so a session that starts
+    // on `ready` must not speak with the defaults. The service worker applies
+    // its interception rule from here too — one read, one report.
+    const { tts } = fakeTts();
+    const saved: Settings = {
+      ...DEFAULT_SETTINGS,
+      volume: 0.5,
+      rate: 1.25,
+      interceptPdf: true,
+    };
+    const applied: Array<[Settings, Settings]> = [];
+    let ready = false;
+    let readyWhenApplied: boolean | null = null;
+
+    const app = createApp({
+      tts,
+      storage: { session: fakeSession(), local: fakeLocal({ [SETTINGS_KEY]: saved }) },
+      onSettings: (next, previous) => {
+        applied.push([next, previous]);
+        readyWhenApplied = ready;
+      },
+    });
+    void app.ready.then(() => {
+      ready = true;
+    });
+
+    await app.ready;
+
+    expect(applied).toEqual([[saved, DEFAULT_SETTINGS]]);
+    expect(readyWhenApplied).toBe(false);
+  });
+
+  it('reports a settings change on top of the value it had', async () => {
+    const { tts } = fakeTts();
+    const changes = fakeChanges();
+    const applied: Array<[Settings, Settings]> = [];
+    const app = createApp({
+      tts,
+      storage: { session: fakeSession(), local: fakeLocal(), onChanged: changes.api },
+      onSettings: (next, previous) => applied.push([next, previous]),
+    });
+    await app.ready;
+
+    const next: Settings = { ...DEFAULT_SETTINGS, volume: 0.25 };
+    changes.deliver(next);
+
+    expect(applied).toEqual([
+      [DEFAULT_SETTINGS, DEFAULT_SETTINGS],
+      [next, DEFAULT_SETTINGS],
+    ]);
+  });
+
+  it('reports the defaults when the settings cannot be read', async () => {
+    // An unreadable preference must not stop the reader, and it must still be
+    // reported: a rule an earlier run left installed is not one these settings
+    // account for.
+    const { tts } = fakeTts();
+    const failing: LocalStorageArea & { remove(key: string): Promise<void> } = {
+      async get(key) {
+        const names = Array.isArray(key) ? key : [key];
+        if (names.includes(SETTINGS_KEY)) throw new Error('storage is gone');
+        return {};
+      },
+      set: async () => {},
+      remove: async () => {},
+    };
+    const applied: Array<[Settings, Settings]> = [];
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const app = createApp({
+      tts,
+      storage: { session: fakeSession(), local: failing },
+      onSettings: (next, previous) => applied.push([next, previous]),
+    });
+    await app.ready;
+
+    expect(applied).toEqual([[DEFAULT_SETTINGS, DEFAULT_SETTINGS]]);
+    error.mockRestore();
   });
 
   it('speaks with the browser voice when nothing is configured', async () => {

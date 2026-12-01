@@ -27,7 +27,7 @@ use phonemize::dictionary::{
     DictionaryRegistry, JIEBA_ZH, WETEXT_ZH_TN_TAGGER, WETEXT_ZH_TN_TRADITIONAL_TO_SIMPLE,
     WETEXT_ZH_TN_VERBALIZER,
 };
-use phonemize::tn::wetext::Normalizer;
+use phonemize::tn::Normalizer;
 
 use common::{chinese_options, chinese_phonemizer, chinese_tn, wetext_compressed, WETEXT_ZH_NAMES};
 

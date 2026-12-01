@@ -28,6 +28,9 @@ export const SIDEBAR_MAX_WIDTH = 360;
 /** What the sidebar opens at, before anyone drags it. */
 export const SIDEBAR_DEFAULT_WIDTH = 180;
 
+/** How far one arrow key moves the handle, in pixels. */
+const KEYBOARD_STEP = 10;
+
 /** Keep a dragged width inside the bounds the thumbnails are laid out for. */
 export function clampSidebarWidth(width: number): number {
   return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, width));
@@ -42,6 +45,13 @@ export interface SidebarResize {
   onPointerMove(event: PointerEvent): void;
   /** The button was released, or the capture was taken away. */
   onPointerUp(event: PointerEvent): void;
+  /**
+   * Move the handle with the arrow keys.
+   *
+   * A separator is a control: the same widths a drag can reach have to be
+   * reachable without a pointer.
+   */
+  onKeyDown(event: KeyboardEvent): void;
 }
 
 /** Where the drag started: the pointer's x and the width at the time. */
@@ -97,6 +107,13 @@ export function useSidebarResize(initialWidth = SIDEBAR_DEFAULT_WIDTH): SidebarR
       if (handle?.hasPointerCapture?.(event.pointerId)) {
         handle.releasePointerCapture(event.pointerId);
       }
+    },
+    onKeyDown(event) {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      // Otherwise the arrow key scrolls the page underneath the sidebar.
+      event.preventDefault();
+      const delta = event.key === 'ArrowRight' ? KEYBOARD_STEP : -KEYBOARD_STEP;
+      setWidth((current) => clampSidebarWidth(current + delta));
     },
   };
 }

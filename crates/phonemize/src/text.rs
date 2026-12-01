@@ -23,23 +23,9 @@ pub struct SpannedRun {
     pub start: usize,
 }
 
-impl SpannedRun {
-    /// How many characters the run holds.
-    pub fn len(&self) -> usize {
-        self.run.text().chars().count()
-    }
-}
-
 impl ScriptRun {
     /// The run's text, whichever kind it is.
     pub fn text(&self) -> &str {
-        match self {
-            Self::Han(text) | Self::Kana(text) | Self::Latin(text) | Self::Other(text) => text,
-        }
-    }
-
-    /// The run's text as an owned string, dropping the kind.
-    pub fn into_text(self) -> String {
         match self {
             Self::Han(text) | Self::Kana(text) | Self::Latin(text) | Self::Other(text) => text,
         }
@@ -241,8 +227,7 @@ pub fn segment_japanese_spanned(text: &SpannedText) -> Vec<SpannedRun> {
 fn segment_by_spanned(text: &SpannedText, merge_kanji_into_kana: bool) -> Vec<SpannedRun> {
     let mut runs: Vec<SpannedRun> = Vec::new();
 
-    let mut index = 0usize;
-    for ch in text.text().chars() {
+    for (index, ch) in text.text().chars().enumerate() {
         let mut kind = classify(ch);
         if merge_kanji_into_kana && kind == Kind::Han {
             kind = Kind::Kana;
@@ -260,7 +245,6 @@ fn segment_by_spanned(text: &SpannedText, merge_kanji_into_kana: bool) -> Vec<Sp
                 start: index,
             });
         }
-        index += 1;
     }
 
     runs

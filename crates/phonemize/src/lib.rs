@@ -52,7 +52,7 @@ use dictionary::{
     WETEXT_EN_TN_VERBALIZER, WETEXT_JA_TN_TAGGER, WETEXT_JA_TN_VERBALIZER, WETEXT_TN_FULL_TO_HALF,
     WETEXT_ZH_TN_TAGGER, WETEXT_ZH_TN_TRADITIONAL_TO_SIMPLE, WETEXT_ZH_TN_VERBALIZER,
 };
-use g2p::en::EnglishG2p;
+use g2p::en::{EnglishError, EnglishG2p};
 use g2p::ja::{SegmenterError, SegmenterJa};
 use g2p::zh::{SegmenterZh, SegmenterZhError};
 use pipeline::PipelineError;
@@ -91,10 +91,10 @@ pub struct Phonemizer {
     /// wasm. A Japanese sentence with no Latin text in it never uses it, and
     /// most of them have none, so the cost is paid by the text that asks for it.
     ///
-    /// `None` inside the cell is a build that cannot phonemize English at all;
-    /// see `pipeline::phonemize_ja` for why that is a warning rather than an
-    /// error.
-    english: OnceLock<Option<EnglishG2p>>,
+    /// `None` inside the cell is a build that cannot phonemize English at all,
+    /// and the error that made it is kept beside it rather than discarded; see
+    /// [`Self::english_build_error`].
+    english: OnceLock<Result<EnglishG2p, EnglishError>>,
     /// The English text normalizer, built by `finish_loading` from the two
     /// grammars the dictionary protocol fetched.
     ///
@@ -223,8 +223,15 @@ impl Phonemizer {
         // Which languages a vocabulary can speak is the dictionary table's
         // question, so ask it rather than repeating the answer — this is the
         // same check `required_dictionaries` makes, and the same one that
-        // rejects a Japanese voice on v1.1-zh.
-        let language = dictionary::check_supported(&options.vocab, &options.lang)
+        // rejects a Japanese voice on v1.1-zh. The id is resolved once: `vocab`
+        // is the same value the vocabulary gate at the end uses, and
+        // `check_supported_vocab` takes it rather than re-matching the string.
+        let vocab = Vocab::for_id(&options.vocab).ok_or_else(|| {
+            PhonemizeError::Dictionary(DictionaryError::UnknownVocab {
+                vocab: options.vocab.clone(),
+            })
+        })?;
+        let language = dictionary::check_supported_vocab(vocab, &options.lang)
             .map_err(PhonemizeError::Dictionary)?;
 
         let phonemes = match language {
@@ -281,14 +288,9 @@ impl Phonemizer {
         // match the phonemes fails loudly instead of losing the characters the
         // tokenizer would silently delete.
         //
-        // The name was already checked by `check_supported` above, so this
-        // lookup cannot fail — and an error rather than a panic, because a panic
-        // inside the wasm takes the worker with it.
-        let vocab = Vocab::for_id(&options.vocab).ok_or_else(|| {
-            PhonemizeError::Dictionary(DictionaryError::UnknownVocab {
-                vocab: options.vocab.clone(),
-            })
-        })?;
+        // `vocab` was resolved once above, before the pipeline ran, so there is
+        // no second lookup to fail — and an error rather than a panic, because a
+        // panic inside the wasm takes the worker with it.
         // Repair before validating, so that a character the vocabulary cannot
         // express is rewritten rather than reported — `ɚ` → `əɹ` for v1.1-zh.
         let repaired = vocab.repair(&phonemes.phonemes);
@@ -301,17 +303,18 @@ impl Phonemizer {
         // agree exactly when no replacement contains a character a later pass
         // would substitute again, so when they could disagree the spans are
         // dropped rather than carried at offsets nobody verified.
-        let spans = phonemes.spans.and_then(|spans| {
-            match vocab.repair_offsets(&phonemes.phonemes) {
-                None => Some(spans),
-                Some(offsets) => {
-                    if !vocab.replacement_is_terminal() {
-                        return None;
+        let spans =
+            phonemes
+                .spans
+                .and_then(|spans| match vocab.repair_offsets(&phonemes.phonemes) {
+                    None => Some(spans),
+                    Some(offsets) => {
+                        if !vocab.replacement_is_terminal() {
+                            return None;
+                        }
+                        Some(move_spans(spans, &offsets))
                     }
-                    Some(move_spans(spans, &offsets))
-                }
-            }
-        });
+                });
 
         Ok(PhonemizeResult {
             phonemes: repaired.into_owned(),
@@ -327,8 +330,23 @@ impl Phonemizer {
     /// for text that never contains a Latin character. The failure is cached too
     /// — a build whose embedded dictionary will not parse fails the same way
     /// every time, and retrying it per sentence would only be slower.
+    ///
+    /// The cell holds the `Result`, not `Option`: the error is what says *why*
+    /// English cannot be read, and discarding it left a caller with a silent
+    /// `None`. [`Self::english_build_error`] is the way back to it.
     fn english(&self) -> Option<&EnglishG2p> {
-        self.english.get_or_init(|| EnglishG2p::new().ok()).as_ref()
+        self.english.get_or_init(EnglishG2p::new).as_ref().ok()
+    }
+
+    /// Why the English backend could not be built, if it could not.
+    ///
+    /// Diagnostic surface rather than a pipeline path: a caller that gets no
+    /// English phonemes (`pipeline::no_pronunciation`) can ask this to learn
+    /// whether the backend is missing or the word is, which the `None` from
+    /// `Self::english` alone cannot say. Building happens on the first call
+    /// either way, so asking after a sentence costs nothing.
+    pub fn english_build_error(&self) -> Option<&EnglishError> {
+        self.english.get_or_init(EnglishG2p::new).as_ref().err()
     }
 
     /// Build the backends the last `required_dictionaries` asked for.
@@ -391,7 +409,7 @@ impl Phonemizer {
         if self.english_tn.is_none() {
             self.english_tn = build_tn(
                 &self.dictionaries,
-                &[
+                [
                     WETEXT_EN_TN_TAGGER,
                     WETEXT_EN_TN_VERBALIZER,
                     WETEXT_TN_FULL_TO_HALF,
@@ -403,7 +421,7 @@ impl Phonemizer {
         if self.chinese_tn.is_none() {
             self.chinese_tn = build_tn(
                 &self.dictionaries,
-                &[
+                [
                     WETEXT_ZH_TN_TAGGER,
                     WETEXT_ZH_TN_VERBALIZER,
                     WETEXT_ZH_TN_TRADITIONAL_TO_SIMPLE,
@@ -415,7 +433,7 @@ impl Phonemizer {
         if self.japanese_tn.is_none() {
             self.japanese_tn = build_tn(
                 &self.dictionaries,
-                &[
+                [
                     WETEXT_JA_TN_TAGGER,
                     WETEXT_JA_TN_VERBALIZER,
                     WETEXT_TN_FULL_TO_HALF,
@@ -491,27 +509,30 @@ fn move_spans(spans: Vec<PhonemeSpan>, offsets: &[(usize, usize)]) -> Vec<Phonem
 /// through a method call on `self`, and threading the registry through as an
 /// argument is cheaper than a bespoke split-borrow helper.
 ///
-/// All of `asset_names` or nothing, and the list is every FST the configuration
+/// `asset_names` is an array rather than a slice, so the number of FSTs is part
+/// of the type: `build` indexes `fsts[0..3]` (or however many the language has)
+/// and the array makes that count a compile-time fact instead of a run-time slice
+/// bound. All of them or nothing, and the list is every FST the configuration
 /// will ask for in the order its builder takes them. All-or-nothing is what keeps
 /// a missing file from becoming a *silent* wrong answer: the configuration asks
 /// for each of them by name, and a name that was never supplied is a
-/// [`WeTextError::FstNotFound`] at the first sentence rather than here — which
-/// is a [`tn::NoReader::Failed`] and therefore a refusal, not a sentence read
-/// some worse way: there is no hand-written reader left to swallow it. A caller
-/// that went through `prepare` cannot reach that state, because
-/// `dictionary_names` lists every one of them and `finish` refuses a partial load.
-fn build_tn(
+/// [`WeTextError::FstNotFound`] at the first sentence rather than here — which is
+/// a [`tn::NoReader::Failed`] and therefore a refusal, not a sentence read some
+/// worse way: there is no hand-written reader left to swallow it. A caller that
+/// went through `prepare` cannot reach that state, because `dictionary_names`
+/// lists every one of them and `finish` refuses a partial load.
+fn build_tn<const N: usize>(
     dictionaries: &DictionaryRegistry,
-    asset_names: &[&str],
+    asset_names: [&str; N],
     lang: &'static str,
-    build: fn(&[&[u8]]) -> Result<WeTextNormalizer, WeTextError>,
+    build: fn(&[&[u8]; N]) -> Result<WeTextNormalizer, WeTextError>,
 ) -> Result<Option<WeTextNormalizer>, BackendError> {
-    let mut fsts = Vec::with_capacity(asset_names.len());
-    for name in asset_names {
+    let mut fsts: [&[u8]; N] = [&[][..]; N];
+    for (slot, name) in fsts.iter_mut().zip(asset_names) {
         let Some(bytes) = dictionaries.get(name) else {
             return Ok(None);
         };
-        fsts.push(bytes);
+        *slot = bytes;
     }
 
     build(&fsts)
@@ -520,10 +541,11 @@ fn build_tn(
 }
 
 /// Why phonemizing failed.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PhonemizeError {
     /// The vocabulary is unknown, or cannot speak the language.
-    Dictionary(DictionaryError),
+    #[error("{}: {error}", self.code(), error = .0)]
+    Dictionary(#[from] DictionaryError),
     /// The language's dictionary was never loaded — `prepare` was not called, or
     /// the caller did not check its result.
     ///
@@ -533,17 +555,17 @@ pub enum PhonemizeError {
     /// those declared dictionaries, and every language reads its numerals with it
     /// (`tn::NoReader::NoEngine`). A sentence the engine was not needed for does not
     /// get this error, so an unprepared English call still phonemizes prose.
+    #[error(
+        "dictionary-not-loaded: nothing was prepared for {lang:?} — call prepare() before phonemize()"
+    )]
     NotPrepared { lang: String },
-    /// This build has no pipeline for a language the vocabulary can speak.
-    ///
-    /// Distinct from [`DictionaryError::UnsupportedLanguage`]: the voice is
-    /// fine, the migration is not finished.
-    NotImplemented { lang: String },
     /// The pipeline itself failed.
-    Pipeline(PipelineError),
+    #[error("{}: {error}", self.code(), error = .0)]
+    Pipeline(#[from] PipelineError),
     /// The phonemes do not belong to the vocabulary, and the tokenizer
     /// would drop the characters it does not know without saying so.
-    Vocab(VocabError),
+    #[error("{}: {error}", self.code(), error = .0)]
+    Vocab(#[from] VocabError),
 }
 
 impl PhonemizeError {
@@ -552,52 +574,29 @@ impl PhonemizeError {
         match self {
             Self::Dictionary(error) => error.code(),
             Self::NotPrepared { .. } => "dictionary-not-loaded",
-            Self::NotImplemented { .. } => "pipeline-not-implemented",
             Self::Pipeline(error) => error.code(),
             Self::Vocab(error) => error.code(),
         }
     }
 }
 
-impl std::fmt::Display for PhonemizeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: ", self.code())?;
-        match self {
-            Self::Dictionary(error) => write!(f, "{error}"),
-            Self::NotPrepared { lang } => write!(
-                f,
-                "nothing was prepared for {lang:?} — call prepare() before phonemize()"
-            ),
-            Self::NotImplemented { lang } => {
-                write!(f, "this build has no pipeline for {lang:?} yet")
-            }
-            Self::Pipeline(error) => write!(f, "{error}"),
-            Self::Vocab(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-impl From<VocabError> for PhonemizeError {
-    fn from(error: VocabError) -> Self {
-        Self::Vocab(error)
-    }
-}
-
-impl std::error::Error for PhonemizeError {}
-
 /// Why a backend could not be built from the dictionaries that arrived.
 ///
 /// One type for both segmenters, because `finish_loading` is one seam and has to
 /// report one failure: which language's dictionary was unusable is part of the
 /// message, and the `code` is the one the JavaScript side switches on.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum BackendError {
-    Japanese(SegmenterError),
-    Chinese(SegmenterZhError),
+    #[error("{0}")]
+    Japanese(#[from] SegmenterError),
+    #[error("{0}")]
+    Chinese(#[from] SegmenterZhError),
     /// The grammars arrived but are not usable FSTs. `lang` names which
     /// language's pair, because the message is the only thing that says so.
+    #[error("the {lang} text-normalization grammars are unusable: {source}")]
     TextNormalization {
         lang: &'static str,
+        #[source]
         source: WeTextError,
     },
 }
@@ -613,31 +612,6 @@ impl BackendError {
             // reason-to-message table already has an arm for it.
             Self::TextNormalization { .. } => "dictionary-format",
         }
-    }
-}
-
-impl std::fmt::Display for BackendError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Japanese(error) => write!(f, "{error}"),
-            Self::Chinese(error) => write!(f, "{error}"),
-            Self::TextNormalization { lang, source } => write!(
-                f,
-                "the {lang} text-normalization grammars are unusable: {source}"
-            ),
-        }
-    }
-}
-
-impl From<SegmenterError> for BackendError {
-    fn from(error: SegmenterError) -> Self {
-        Self::Japanese(error)
-    }
-}
-
-impl From<SegmenterZhError> for BackendError {
-    fn from(error: SegmenterZhError) -> Self {
-        Self::Chinese(error)
     }
 }
 
@@ -788,5 +762,37 @@ mod tests {
         );
 
         assert_eq!(moved, vec![span(0, 2)]);
+    }
+
+    /// The error chain is `Error::source()`-walkable rather than a bag of
+    /// strings: a caller that wants the cause (the FST name that was missing, the
+    /// component that failed) can reach it without parsing the message.
+    #[test]
+    fn a_phonemize_error_keeps_the_cause_it_was_built_from() {
+        let error = PhonemizeError::from(PipelineError::Numerals(tn::NoReader::NoEngine));
+        assert!(std::error::Error::source(&error).is_some());
+
+        let failed = tn::NoReader::Failed(WeTextError::FstNotFound("en/tn/tagger.fst".into()));
+        assert!(std::error::Error::source(&failed).is_some());
+
+        // And the vocabulary gate's error is a `VocabError`, not a message.
+        let error = PhonemizeError::from(VocabError {
+            vocab: Vocab::V1_0,
+            characters: vec!['A'],
+            phonemes: "A".to_string(),
+        });
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    /// The English backend's failure is kept, not collapsed into `None`.
+    ///
+    /// The embedded dictionary builds in every shipped configuration, so this
+    /// asserts the healthy half of the cell: the error slot exists and is empty
+    /// after the same lazy build a sentence would trigger.
+    #[test]
+    fn the_english_backend_keeps_its_build_error() {
+        let phonemizer = Phonemizer::new();
+        assert!(phonemizer.english().is_some());
+        assert!(phonemizer.english_build_error().is_none());
     }
 }

@@ -29,6 +29,10 @@ type AnyRequest = WorkerRequest | PhonemizeWorkerRequest;
 class FakeWorker {
   readonly posted: AnyRequest[] = [];
   terminated = 0;
+  /** How many times it was asked to go away, whether or not that succeeded. */
+  terminateAttempts = 0;
+  /** Make `terminate` throw, the way a browser fake or a torn worker might. */
+  terminateThrows = false;
   /**
    * Answers every request, when a test wants the exchange to just work.
    *
@@ -69,6 +73,8 @@ class FakeWorker {
   }
 
   terminate(): void {
+    this.terminateAttempts += 1;
+    if (this.terminateThrows) throw new Error('cannot terminate');
     this.terminated += 1;
   }
 
@@ -383,12 +389,34 @@ describe('WorkerLocalEngine', () => {
     expect(phonemizer.listeners).toBe(0);
   });
 
-  it('tells both workers it is done before terminating them', () => {
+  it('terminates both workers, and posts nothing that would be discarded', () => {
+    // `terminate()` drops the worker's message queue with it, so a `dispose`
+    // posted a line earlier is never read: it made the shutdown look orderly
+    // while the only thing that ever happened was the terminate.
     const { kokoro, phonemizer, engine } = setup();
     engine.dispose();
 
-    expect(kokoro.posted.at(-1)).toEqual({ type: 'dispose' });
-    expect(phonemizer.posted.at(-1)).toEqual({ type: 'dispose' });
+    expect(kokoro.posted).toEqual([]);
+    expect(phonemizer.posted).toEqual([]);
+    expect(kokoro.terminated).toBe(1);
+    expect(phonemizer.terminated).toBe(1);
+  });
+
+  it('still takes the other worker down when one terminate throws', async () => {
+    // The two are independent, and a teardown that stopped halfway would leave
+    // a worker running with every request to it still pending.
+    const { kokoro, phonemizer, engine } = setup();
+
+    const loading = engine.load(KOKORO_82M, tierOf('fp32'), 'webgpu');
+    const failure = expect(loading).rejects.toThrow('disposed');
+    kokoro.terminateThrows = true;
+
+    engine.dispose();
+
+    await failure;
+    expect(kokoro.terminateAttempts).toBe(1);
+    expect(phonemizer.terminated).toBe(1);
+    expect(phonemizer.listeners).toBe(0);
   });
 });
 

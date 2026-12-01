@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { extractBlocks } from '~/lib/extractor';
+import { extractBlocks, linkNodes } from '~/lib/extractor';
 
 /** Enough prose for `isProbablyReaderable` to accept the document. */
 function longArticle(): string {
@@ -8,6 +8,32 @@ function longArticle(): string {
 }
 
 describe('extractor', () => {
+  describe('deep documents', () => {
+    it('pairs a 20,000-level tree without recursing', () => {
+      // The clone walk used to recurse once per level. A browser builds a deep
+      // tree natively, so the JS stack is the only limit here and a generated
+      // page can exceed it; the walk has to be iterative.
+      interface FakeNode {
+        childNodes: FakeNode[];
+      }
+      let original: FakeNode = { childNodes: [] };
+      let clone: FakeNode = { childNodes: [] };
+      const leafOriginal = original;
+      const leafClone = clone;
+      for (let i = 0; i < 20_000; i++) {
+        original = { childNodes: [original] };
+        clone = { childNodes: [clone] };
+      }
+
+      const map = new WeakMap<Node, Node>();
+      expect(() =>
+        linkNodes(original as unknown as Node, clone as unknown as Node, map)
+      ).not.toThrow();
+      expect(map.get(clone as unknown as Node)).toBe(original as unknown as Node);
+      expect(map.get(leafClone as unknown as Node)).toBe(leafOriginal as unknown as Node);
+    });
+  });
+
   describe('Readability path', () => {
     beforeEach(() => {
       document.body.innerHTML = `<article>${longArticle()}</article>`;
@@ -59,6 +85,28 @@ describe('extractor', () => {
       expect(blocks[0]?.rangeFor(-1, 3)).toBeNull();
       expect(blocks[0]?.rangeFor(3, 3)).toBeNull();
       expect(blocks[0]?.rangeFor(5, 2)).toBeNull();
+    });
+
+    it('returns null once the page has changed the text node under the range', () => {
+      // An SPA can rewrite a text node between extraction and highlighting; the
+      // offsets kept in the block are then past the new data length, and
+      // `Range.setStart` would throw `IndexSizeError` straight into the reader.
+      document.body.innerHTML = '<p>Hello world.</p>';
+      const blocks = extractBlocks();
+      const node = document.querySelector('p')?.firstChild as Text;
+      node.data = 'Hi';
+
+      expect(() => blocks[0]?.rangeFor(0, 5)).not.toThrow();
+      expect(blocks[0]?.rangeFor(0, 5)).toBeNull();
+    });
+
+    it('returns null once the node is no longer in the document', () => {
+      document.body.innerHTML = '<p>Hello world.</p>';
+      const blocks = extractBlocks();
+      document.querySelector('p')?.remove();
+
+      expect(() => blocks[0]?.rangeFor(0, 5)).not.toThrow();
+      expect(blocks[0]?.rangeFor(0, 5)).toBeNull();
     });
   });
 

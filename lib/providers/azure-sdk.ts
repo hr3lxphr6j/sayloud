@@ -3,12 +3,13 @@
  *
  * This module is reachable only through the dynamic `import()` in `azure.ts`,
  * so the SDK (~400KB) is code-split into its own chunk and never reaches the
- * content script. `azure.ts` owns the seam and the error vocabulary; this file
- * owns the translation to and from the SDK's types.
+ * content script. `azure.ts` owns the provider and `azure-types.ts` owns the
+ * seam and the error vocabulary; this file owns the translation to and from the
+ * SDK's types.
  *
- * Importing `./azure` here is not a load-order hazard: the only path into this
- * module is the dynamic import inside a method of `AzureProvider`, which
- * cannot run before `./azure` has finished evaluating.
+ * Nothing here imports `./azure`: the declarations both sides share, the cancel
+ * codes included, are in `./azure-types`, which is what keeps the two modules
+ * from forming a cycle.
  */
 import {
   AudioConfig,
@@ -29,8 +30,8 @@ import type {
   AzureSynthesizer,
   AzureSynthesizerOptions,
   AzureWordBoundary,
-} from './azure';
-import { mapCancellationError } from './azure';
+} from './azure-types';
+import { mapCancellationError } from './azure-types';
 import { abortError } from './errors';
 import type { Voice } from './types';
 

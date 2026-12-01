@@ -124,6 +124,15 @@ export function useProviderFormActions({
    */
   const revision = useRef(0);
   const writeQueue = useRef(Promise.resolve());
+  /**
+   * Whether the config this form was opened for has been deleted.
+   *
+   * The form deletes on a click, and the click first blurs the field that has
+   * focus — which is what starts an auto-save. The delete is queued behind that
+   * write, and this flag is what stops a save that was already waiting inside
+   * the queue from writing the key back afterwards.
+   */
+  const deleted = useRef(false);
   /** The saved config as form values, which is what an edit is measured against. */
   const savedValues = configToFormValues(schema, saved);
 
@@ -146,6 +155,8 @@ export function useProviderFormActions({
   const update = (key: string, value: FormValue) => {
     setValues((current) => ({ ...current, [key]: value }));
     revision.current += 1;
+    // A new edit starts a new config; whatever was deleted before is not this.
+    deleted.current = false;
     // A result from before the edit describes a config that no longer exists.
     setTest({ kind: 'idle' });
     setSave({ kind: 'idle' });
@@ -211,6 +222,9 @@ export function useProviderFormActions({
           }
           return;
         }
+        // The delete happened while this write was waiting for its grant.
+        // Writing now would resurrect the key the user just removed.
+        if (deleted.current) return;
         await store.saveConfig(config);
         // Saving is not switching, and this row was already the one in use — so
         // re-point the active config at what was just saved. Leaving the old
@@ -244,6 +258,9 @@ export function useProviderFormActions({
    * as they were.
    */
   const autoSave = () => {
+    // The form has been deleted: the fields are empty, and a blur that arrives
+    // after the click has nothing to save.
+    if (deleted.current) return;
     setTouched(true);
     if (!draft) {
       // The fields say which one is wrong; the line says that nothing was
@@ -273,20 +290,34 @@ export function useProviderFormActions({
   };
 
   const onDelete = async () => {
-    startWrite();
-    try {
-      await store.forgetConfig(schema.id);
-      setValues(configToFormValues(schema, null));
-      setTest({ kind: 'idle' });
-      setSave({ kind: 'ok', message: t('provider.deleted') });
-      // Deleting the active provider also made the browser voice active.
-      onChanged();
-    } catch (error) {
-      setSave({
-        kind: 'error',
-        message: t('provider.delete-failed', { detail: errorMessage(error) }),
-      });
-    }
+    // Set before the queued operation runs: the focusout that precedes this
+    // click may already be waiting inside `write`, and it must not save the
+    // key that is about to be deleted.
+    deleted.current = true;
+
+    const operation = async (): Promise<void> => {
+      startWrite();
+      try {
+        await store.forgetConfig(schema.id);
+        setValues(configToFormValues(schema, null));
+        setTest({ kind: 'idle' });
+        setSave({ kind: 'ok', message: t('provider.deleted') });
+        // Deleting the active provider also made the browser voice active.
+        onChanged();
+      } catch (error) {
+        // The config is still there, so a later blur may save it again.
+        deleted.current = false;
+        setSave({
+          kind: 'error',
+          message: t('provider.delete-failed', { detail: errorMessage(error) }),
+        });
+      }
+    };
+
+    // The same queue as the saves: a delete must land after the write it was
+    // clicked during, or the write lands after it and the key comes back.
+    writeQueue.current = writeQueue.current.catch(() => {}).then(operation);
+    await writeQueue.current;
   };
 
   return {

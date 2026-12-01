@@ -2,6 +2,15 @@
 name = "phonemize"
 version = "0.1.0"
 edition = "2021"
+# The actual minimum, not the edition's. The longest pole is `rustfst`'s
+# `ordered-float` dependency (1.90); `lindera` 6.2 asks for 1.88, and the crate
+# itself uses `std::sync::LazyLock` (1.80) and `Option::is_some_and` (1.70).
+# Declaring 1.82, as the review first suggested, would be a promise the
+# dependency graph cannot keep.
+rust-version = "1.90"
+
+[lints]
+workspace = true
 
 # `cdylib` is what wasm-pack turns into `phonemize_bg.wasm`. `rlib` is what makes
 # the crate usable from `tests/` — a `cdylib`-only crate cannot be linked into an
@@ -169,3 +178,25 @@ serde_json = "1"
 # has to be said about which backend to use, and a direct dependency there would
 # only pin a version this crate does not otherwise care about.
 getrandom = { version = "0.3", features = ["wasm_js"] }
+
+# wasm-pack's own optimization pass. `-Oz` is the size setting that matches the
+# rest of the release profile (`opt-level = "z"`, LTO, one codegen unit): this
+# module ships inside the extension. Speed was measured before it was adopted
+# (see the 2026-11-30 review follow-up) because `-Oz` can cost run time as well
+# as bytes.
+#
+# wasm-pack's defaults add only `--enable-reference-types`, and its default `-O`
+# happens to validate without the rest; `-Oz` runs the passes that validate the
+# target features rustc emits (`memory.copy`, SIMD), so they are named here.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = [
+  "-Oz",
+  "--enable-bulk-memory",
+  "--enable-bulk-memory-opt",
+  "--enable-simd",
+  "--enable-nontrapping-float-to-int",
+  "--enable-sign-ext",
+  "--enable-mutable-globals",
+  "--enable-multivalue",
+  "--enable-reference-types",
+]

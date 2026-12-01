@@ -25,7 +25,14 @@
  */
 
 import { alignTimings } from './align-timings';
-import { errorMessage, isProviderError, ProviderError, type ProviderErrorCode } from './errors';
+import type {
+  AzureOutputFormat,
+  AzureSdkFactory,
+  AzureSpeechSdk,
+  AzureSynthesizer,
+  AzureWordBoundary,
+} from './azure-types';
+import { errorMessage, isProviderError, ProviderError } from './errors';
 import type {
   Provider,
   ProviderCapabilities,
@@ -38,17 +45,27 @@ import type {
 import { requireConfig } from './types';
 
 /**
- * Output formats SayLoud offers.
+ * The adapter's vocabulary, re-exported from the module the binding can reach.
  *
- * Deliberately a small, friendly vocabulary rather than the SDK's enum names,
- * which are an implementation detail of the binding layer.
+ * `azure.ts` stays the one name a caller has to know (the provider, the
+ * formats, the cancel codes); the declarations themselves live in
+ * `azure-types.ts`, which both this module and the SDK binding import — and
+ * which neither of them would be able to import from here without the two
+ * becoming a cycle.
  */
-export type AzureOutputFormat =
-  | 'mp3_24khz_48k'
-  | 'mp3_16khz_32k'
-  | 'wav_24khz_16bit'
-  | 'ogg_16khz_opus';
+export type {
+  AzureOutputFormat,
+  AzureSdkFactory,
+  AzureSpeakResult,
+  AzureSpeechSdk,
+  AzureSynthesizer,
+  AzureSynthesizerOptions,
+  AzureWordBoundary,
+} from './azure-types';
+/** The cancel codes, and their mapping onto ours. */
+export { AZURE_CANCELLATION_CODES, mapCancellationError } from './azure-types';
 
+/** The format used when a stored config names one this build does not know. */
 export const DEFAULT_OUTPUT_FORMAT: AzureOutputFormat = 'mp3_24khz_48k';
 
 const MIME_BY_FORMAT: Record<AzureOutputFormat, string> = {
@@ -64,89 +81,10 @@ export function isAzureOutputFormat(value: string): value is AzureOutputFormat {
 }
 
 /**
- * The SDK's `CancellationErrorCode` values.
- *
- * Mirrored as plain numbers so this module never imports the SDK; `azure-sdk`
- * asserts the two stay in step.
+ * The cancel codes the binding maps onto our error codes live in
+ * `azure-types.ts`, together with the seam's own types: the binding needs them
+ * too, and the re-exports above keep the vocabulary under this module's name.
  */
-export const AZURE_CANCELLATION_CODES = {
-  noError: 0,
-  authenticationFailure: 1,
-  badRequestParameters: 2,
-  tooManyRequests: 3,
-  connectionFailure: 4,
-  serviceTimeout: 5,
-  serviceError: 6,
-  runtimeError: 7,
-  /** Documented as "quota overrun on existing key". */
-  forbidden: 8,
-} as const;
-
-const CODE_TO_ERROR: Record<number, ProviderErrorCode> = {
-  [AZURE_CANCELLATION_CODES.authenticationFailure]: 'invalid-key',
-  [AZURE_CANCELLATION_CODES.tooManyRequests]: 'rate-limit',
-  [AZURE_CANCELLATION_CODES.connectionFailure]: 'network-error',
-  [AZURE_CANCELLATION_CODES.serviceTimeout]: 'service-unavailable',
-  [AZURE_CANCELLATION_CODES.serviceError]: 'service-unavailable',
-  [AZURE_CANCELLATION_CODES.forbidden]: 'no-quota',
-  [AZURE_CANCELLATION_CODES.badRequestParameters]: 'unknown',
-  [AZURE_CANCELLATION_CODES.runtimeError]: 'unknown',
-};
-
-/**
- * Map an SDK cancellation code to a unified one.
- *
- * `details` carries only the code and message: the SDK's error details can
- * echo the request URL, which contains the subscription key.
- */
-export function mapCancellationError(code: number | undefined, message: string): ProviderError {
-  const mapped = code === undefined ? undefined : CODE_TO_ERROR[code];
-  return new ProviderError(mapped ?? 'unknown', message, { code });
-}
-
-/** One `WordBoundary` event, converted out of the SDK's units. */
-export interface AzureWordBoundary {
-  /** Offset into the text passed to `speak()`. */
-  textOffset: number;
-  /** Offset from the start of the audio. */
-  audioOffsetMs: number;
-  durationMs: number;
-}
-
-export interface AzureSpeakResult {
-  audio: ArrayBuffer;
-  /** 0 when the SDK reports no duration. */
-  durationMs: number;
-}
-
-/** What `AzureProvider` needs from the SDK, per request. */
-export interface AzureSynthesizer {
-  speak(
-    text: string,
-    onWordBoundary: (boundary: AzureWordBoundary) => void,
-    signal: AbortSignal
-  ): Promise<AzureSpeakResult>;
-  listVoices(locale: string | undefined, signal: AbortSignal): Promise<Voice[]>;
-  /** Releases the WebSocket. Safe to call more than once. */
-  close(): void;
-}
-
-export interface AzureSynthesizerOptions {
-  subscriptionKey: string;
-  region: string;
-  /** Only needed for synthesis; voice listing and key validation omit it. */
-  voiceName?: string;
-  outputFormat: AzureOutputFormat;
-  /** BCP-47 hint; the SDK infers the language from the voice name when omitted. */
-  lang?: string;
-}
-
-/** The seam: everything `AzureProvider` uses from the Speech SDK. */
-export interface AzureSpeechSdk {
-  createSynthesizer(options: AzureSynthesizerOptions): Promise<AzureSynthesizer>;
-}
-
-export type AzureSdkFactory = () => Promise<AzureSpeechSdk>;
 
 /**
  * Load the real SDK.

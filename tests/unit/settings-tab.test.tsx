@@ -13,7 +13,7 @@ import type { CacheUsage } from '~/lib/cache-admin';
 import { ConfigStore, type LocalStorageArea } from '~/lib/config-store';
 import type { PermissionsApi } from '~/lib/provider-origins';
 import type { AdapterProviderId } from '~/lib/providers/registry';
-import type { Provider } from '~/lib/providers/types';
+import type { Provider, ProviderConfig } from '~/lib/providers/types';
 import { SETTINGS_KEY, SettingsStore } from '~/lib/settings-store';
 
 function memoryArea(initial: Record<string, unknown> = {}): LocalStorageArea {
@@ -60,11 +60,15 @@ function renderTab({
   initial = {},
   version,
   permissions,
+  config = null,
+  savedConfigs = {},
 }: {
   cache?: ReturnType<typeof fakeCache>['admin'];
   initial?: Record<string, unknown>;
   version?: string;
   permissions?: PermissionsApi;
+  config?: ProviderConfig | null;
+  savedConfigs?: Record<string, ProviderConfig>;
 } = {}) {
   const area = memoryArea(initial);
   const store = new SettingsStore(area);
@@ -72,8 +76,8 @@ function renderTab({
     <SettingsTab
       store={new ConfigStore(area)}
       providers={providers}
-      config={null}
-      savedConfigs={{}}
+      config={config}
+      savedConfigs={savedConfigs}
       voices={{}}
       voiceNames={{}}
       settings={store}
@@ -245,6 +249,32 @@ describe('the pdf card', () => {
 
     expect(remove).toHaveBeenCalledWith({ origins: ['http://*/*', 'https://*/*'] });
     await waitFor(async () => expect((await store.load()).interceptPdf).toBe(false));
+  });
+
+  it('keeps the broad grant while a service still depends on it', async () => {
+    const remove = vi.fn(async () => true);
+    const volcengine: ProviderConfig = {
+      provider: 'volcengine',
+      apiKey: 'volc-key',
+      resourceId: 'seed-tts-2.0',
+    };
+    const { store } = renderTab({
+      initial: { [SETTINGS_KEY]: { interceptPdf: true } },
+      permissions: { request: vi.fn(async () => true), remove },
+      // Volcengine's own grant was never asked for separately: with the broad
+      // PDF grant in place, `permissions.request` reports it as satisfied.
+      // Revoking the broad grant would take the service's access with it.
+      config: volcengine,
+      savedConfigs: { volcengine },
+    });
+
+    const control = screen.getByRole('switch', { name: 'Open PDFs in SayLoud' });
+    await waitFor(() => expect(control.getAttribute('aria-checked')).toBe('true'));
+    fireEvent.click(control);
+
+    // Interception is still turned off; only the grant is kept.
+    await waitFor(async () => expect((await store.load()).interceptPdf).toBe(false));
+    expect(remove).not.toHaveBeenCalled();
   });
 });
 

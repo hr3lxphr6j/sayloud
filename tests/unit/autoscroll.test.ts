@@ -203,6 +203,16 @@ describe('scrollBehavior', () => {
 
     expect(scrollBehavior()).toBe('smooth');
   });
+
+  it('is instant when the document has no documentElement', () => {
+    // The content script can run while the document is being torn down (a
+    // navigation) and `documentElement` is then null; reading `.style` off it
+    // would throw inside the playback loop.
+    vi.spyOn(window, 'matchMedia').mockReturnValue({ matches: false } as MediaQueryList);
+    vi.spyOn(document, 'documentElement', 'get').mockReturnValue(null as unknown as HTMLElement);
+
+    expect(scrollBehavior()).toBe('auto');
+  });
 });
 
 describe('ScrollSuspension', () => {

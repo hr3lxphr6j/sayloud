@@ -1,9 +1,9 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/preact';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SidePanel } from '~/entrypoints/sidepanel/SidePanel';
 import { CONFIG_KEY, ConfigStore, type LocalStorageArea } from '~/lib/config-store';
 import type { AdapterProviderId } from '~/lib/providers/registry';
-import type { Provider } from '~/lib/providers/types';
+import type { Provider, ProviderConfig } from '~/lib/providers/types';
 import type { SessionWatch } from '~/lib/session-watch';
 import { SETTINGS_KEY, SettingsStore, type StorageChangeApi } from '~/lib/settings-store';
 
@@ -171,6 +171,13 @@ describe('SidePanel', () => {
 });
 
 describe('the tab list', () => {
+  /** A provider row's activation circle, the way the settings tab renders one. */
+  function providerRadio(id: string): HTMLInputElement {
+    const radio = document.querySelector(`[data-provider="${id}"] .provider-radio`);
+    if (!radio) throw new Error(`no activation circle for ${id}`);
+    return radio as HTMLInputElement;
+  }
+
   it('renders a tab per entry, in order', async () => {
     renderPanel();
 
@@ -222,6 +229,100 @@ describe('the tab list', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
 
     expect(await screen.findByRole('tab', { name: 'Reading' })).toBeTruthy();
+  });
+
+  it('keeps one tab stop and moves it with the arrow keys, Home and End', () => {
+    renderPanel();
+    const reading = screen.getByRole('tab', { name: 'Reading' });
+    const settings = screen.getByRole('tab', { name: 'Settings' });
+    const models = screen.getByRole('tab', { name: 'Models' });
+
+    // Roving tabIndex: the whole tab list is one Tab stop, and the arrows move
+    // within it. Without it every tab is a stop, which reads as three separate
+    // controls rather than one group.
+    expect(reading.getAttribute('tabindex')).toBe('0');
+    expect(settings.getAttribute('tabindex')).toBe('-1');
+    expect(models.getAttribute('tabindex')).toBe('-1');
+
+    fireEvent.keyDown(reading, { key: 'ArrowRight' });
+    expect(settings.getAttribute('aria-selected')).toBe('true');
+    expect(settings.getAttribute('tabindex')).toBe('0');
+    expect(reading.getAttribute('tabindex')).toBe('-1');
+    // Selection and focus move together, so the next arrow key starts where
+    // the eye is.
+    expect(document.activeElement).toBe(settings);
+
+    fireEvent.keyDown(settings, { key: 'End' });
+    expect(models.getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(models);
+
+    fireEvent.keyDown(models, { key: 'Home' });
+    expect(reading.getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(reading);
+
+    // Both ends wrap: the tab list is a cycle, not a range with dead ends.
+    fireEvent.keyDown(reading, { key: 'ArrowLeft' });
+    expect(models.getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(models, { key: 'ArrowRight' });
+    expect(reading.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('keeps the newest reload when two of them finish out of order', async () => {
+    const dashscope = { provider: 'dashscope', apiKey: 'sk-dash' } as const;
+    const volcengine = {
+      provider: 'volcengine',
+      apiKey: 'volc-key',
+      resourceId: 'seed-tts-2.0',
+    } as const;
+    let active: ProviderConfig = { provider: 'browser' } as ProviderConfig;
+    let gated = false;
+    const pending: Array<() => void> = [];
+    const store = {
+      getConfig: vi.fn(() => {
+        if (!gated) return Promise.resolve(active);
+        // The snapshot is taken when the read starts, which is what makes a
+        // slow read answer with a value that is already out of date.
+        const snapshot = active;
+        return new Promise<ProviderConfig>((resolve) => pending.push(() => resolve(snapshot)));
+      }),
+      getSavedConfigs: vi.fn(async () => ({ dashscope, volcengine })),
+      getSelectedVoices: vi.fn(async () => ({})),
+      getVoiceNames: vi.fn(async () => ({})),
+      setActiveConfig: vi.fn(async (provider: string) => {
+        active =
+          provider === 'dashscope'
+            ? dashscope
+            : provider === 'volcengine'
+              ? volcengine
+              : ({ provider } as ProviderConfig);
+        return true;
+      }),
+      saveConfig: vi.fn(async () => {}),
+      forgetConfig: vi.fn(async () => {}),
+    } as unknown as ConfigStore;
+    const session = { subscribe: () => () => {}, load: async () => null };
+
+    render(
+      <SidePanel store={store} providers={providers} session={session as unknown as SessionWatch} />
+    );
+    fireEvent.click(screen.getByRole('tab', { name: 'Settings' }));
+    await screen.findByLabelText('Interface language');
+
+    gated = true;
+    fireEvent.click(providerRadio('volcengine'));
+    await waitFor(() => expect(store.getConfig).toHaveBeenCalledTimes(2));
+    fireEvent.click(providerRadio('dashscope'));
+    await waitFor(() => expect(store.getConfig).toHaveBeenCalledTimes(3));
+
+    // The newer read answers first, then the older one arrives late. The late
+    // answer describes a selection the user has already left behind.
+    pending[1]?.();
+    await waitFor(() => expect(providerRadio('dashscope').checked).toBe(true));
+    pending[0]?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(providerRadio('dashscope').checked).toBe(true);
+    expect(providerRadio('volcengine').checked).toBe(false);
   });
 });
 

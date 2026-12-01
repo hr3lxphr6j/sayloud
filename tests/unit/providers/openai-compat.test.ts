@@ -1,7 +1,7 @@
 // @vitest-environment node
 // MSW patches Node's global fetch; happy-dom's fetch is not intercepted.
 import { HttpResponse, http } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   isLocalServer,
   mapErrorCode,
@@ -9,7 +9,7 @@ import {
   OpenAiCompatProvider,
 } from '~/lib/providers/openai-compat';
 import type { OpenAiCompatConfig, ProviderConfig } from '~/lib/providers/types';
-import { base64Of, server, useMswServer } from './server';
+import { base64Of, brokenBodyResponse, server, useMswServer } from './server';
 
 useMswServer();
 
@@ -62,7 +62,11 @@ describe('isLocalServer', () => {
   it.each([
     ['http://localhost:8880/v1', true],
     ['http://127.0.0.1:8880/v1', true],
+    ['http://127.0.0.2:8880/v1', true],
+    ['http://[::1]:8880/v1', true],
+    ['http://kokoro.localhost:8880/v1', true],
     ['https://api.openai.com/v1', false],
+    ['https://localhost.example.com/v1', false],
     ['not a url', false],
   ])('classifies %s as %s', (url, expected) => {
     expect(isLocalServer(url)).toBe(expected);
@@ -147,6 +151,47 @@ describe('synthesize (standard endpoint)', () => {
     expect(seenHeaders?.get('authorization')).toBe('Bearer sk-test');
   });
 
+  it('keeps the configured key authoritative over the configured extra headers', async () => {
+    let seenHeaders: Headers | undefined;
+
+    server.use(
+      http.post(SPEECH, ({ request }) => {
+        seenHeaders = request.headers;
+        return audioResponse([1]);
+      })
+    );
+
+    // The key field is the credential the form owns; a header line copied from
+    // somewhere else must not silently replace it (a stale token, or a proxy
+    // that echoes one). Case-insensitive, because HTTP header names are.
+    await provider.synthesize(
+      { text: 'Hello.', voiceId: 'alloy', signal },
+      config({ headers: { authorization: 'Bearer old-token' } })
+    );
+
+    expect(seenHeaders?.get('authorization')).toBe('Bearer sk-test');
+  });
+
+  it('sends an extra Authorization header when no key is configured', async () => {
+    let seenHeaders: Headers | undefined;
+
+    server.use(
+      http.post(SPEECH, ({ request }) => {
+        seenHeaders = request.headers;
+        return audioResponse([1]);
+      })
+    );
+
+    // With no key field there is nothing to override: the header *is* the
+    // credential, which is how a gateway with an unusual auth scheme is used.
+    await provider.synthesize(
+      { text: 'Hello.', voiceId: 'alloy', signal },
+      config({ apiKey: undefined, headers: { Authorization: 'Custom abc' } })
+    );
+
+    expect(seenHeaders?.get('authorization')).toBe('Custom abc');
+  });
+
   it('tolerates a trailing slash on baseUrl', async () => {
     server.use(http.post(SPEECH, () => audioResponse([7])));
 
@@ -175,6 +220,19 @@ describe('synthesize (standard endpoint)', () => {
     await expect(
       provider.synthesize({ text: 'Hello.', voiceId: 'alloy', signal }, config())
     ).rejects.toMatchObject({ code: 'unknown', message: 'server returned empty audio' });
+  });
+
+  it('classifies a body that dies mid-read as a network failure', async () => {
+    // The headers already arrived; the audio itself never did. Escaping as a
+    // bare TypeError would leave the engine with nothing to classify.
+    vi.stubGlobal('fetch', async () => brokenBodyResponse('audio/mpeg'));
+    try {
+      await expect(
+        provider.synthesize({ text: 'Hello.', voiceId: 'alloy', signal }, config())
+      ).rejects.toMatchObject({ name: 'ProviderError', code: 'network-error' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

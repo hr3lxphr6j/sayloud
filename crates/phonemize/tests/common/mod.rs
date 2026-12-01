@@ -26,7 +26,7 @@ use phonemize::dictionary::{
     WETEXT_ZH_TN_TRADITIONAL_TO_SIMPLE, WETEXT_ZH_TN_VERBALIZER,
 };
 use phonemize::tn;
-use phonemize::tn::wetext::{Normalizer, WeTextError};
+use phonemize::tn::{Normalizer, WeTextError};
 use phonemize::{PhonemizeOptions, Phonemizer};
 
 /// Where the Japanese dictionary asset lives, from this crate rather than the

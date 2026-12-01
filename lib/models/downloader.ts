@@ -109,7 +109,7 @@ export interface DownloadOptions {
 }
 
 /** Why a download stopped. The store maps these onto user-facing errors. */
-export type DownloadFailureReason = 'cancelled' | 'network' | 'status' | 'cache';
+export type DownloadFailureReason = 'cancelled' | 'network' | 'status' | 'content' | 'cache';
 
 export class DownloadError extends Error {
   constructor(
@@ -269,24 +269,50 @@ async function downloadOne(
     );
   }
 
+  // A captive portal or a hijacking mirror answers 200 with a page. Caching it
+  // would corrupt the model permanently, and the engine would fail much later
+  // with nothing pointing at the source.
+  const mediaType = mediaTypeOf(response);
+  if (mediaType !== undefined && MARKUP_TYPES.has(mediaType)) {
+    throw contentFailure(file.path, `the source answered with ${mediaType}`);
+  }
+
   const cache = await bucket(context, file.cache);
   const headers = contentTypeOf(response);
+  const expectedLength = declaredLength(response);
   let bodyFailure: DownloadError | null = null;
 
   try {
+    if (shouldValidateJson(file.path, expectedLength)) {
+      const buffer = await responseBytes(file, response);
+      onBytes(buffer.byteLength);
+      checkLength(file.path, buffer.byteLength, expectedLength);
+      checkJson(file.path, buffer);
+      await cache.put(file.key, new Response(buffer, { headers }));
+      return;
+    }
+
     const body = response.body;
     if (!body) {
       // A response with no stream still has bytes; read them in one go.
-      const buffer = await response.arrayBuffer();
+      const buffer = await responseBytes(file, response);
       onBytes(buffer.byteLength);
+      checkLength(file.path, buffer.byteLength, expectedLength);
+      checkBinaryStart(file.path, new Uint8Array(buffer));
       await cache.put(file.key, new Response(buffer, { headers }));
       return;
     }
     await cache.put(
       file.key,
       new Response(
-        countBytes(body, file.path, onBytes, (failure) => {
-          bodyFailure = failure;
+        countBytes(body, {
+          path: file.path,
+          onBytes,
+          onFailure: (failure) => {
+            bodyFailure = failure;
+          },
+          expectedLength,
+          rejectMarkupStart: file.path.endsWith('.onnx'),
         }),
         { headers }
       )
@@ -344,15 +370,30 @@ function asDownloadError(
  * failure of the same promise that would have stored the entry. A read that
  * fails is turned into a `DownloadError` here rather than in the caller's
  * `catch`, which cannot tell a broken connection from a broken write.
+ *
+ * The same pull is the only place a streamed file can be checked: the declared
+ * length is compared at the end (a truncated transfer often ends with a clean
+ * close, so nothing else would notice), and a binary file's first byte is
+ * checked for markup. A failure errors the stream, which makes `cache.put`
+ * reject and the caller delete the key.
  */
+interface ByteChecks {
+  readonly path: string;
+  readonly onBytes: (received: number) => void;
+  readonly onFailure: (failure: DownloadError) => void;
+  /** `Content-Length`, when the response declared an uncompressed one. */
+  readonly expectedLength?: number;
+  /** Check that the first byte is not `<` (see `startsLikeMarkup`). */
+  readonly rejectMarkupStart: boolean;
+}
+
 function countBytes(
   body: ReadableStream<Uint8Array>,
-  path: string,
-  onBytes: (received: number) => void,
-  onFailure: (failure: DownloadError) => void
+  checks: ByteChecks
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let received = 0;
+  let checkedStart = false;
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -360,19 +401,48 @@ function countBytes(
       try {
         result = await reader.read();
       } catch (error) {
-        const failure = readFailure(error, path);
-        onFailure(failure);
+        const failure = readFailure(error, checks.path);
+        checks.onFailure(failure);
         controller.error(failure);
         return;
       }
 
       const { done, value } = result;
       if (done) {
+        if (checks.expectedLength !== undefined && received !== checks.expectedLength) {
+          const failure = contentFailure(
+            checks.path,
+            `the body is ${received} bytes but Content-Length said ${checks.expectedLength}`
+          );
+          checks.onFailure(failure);
+          controller.error(failure);
+          return;
+        }
+        if (checks.rejectMarkupStart && received === 0) {
+          const failure = contentFailure(checks.path, 'the body is empty');
+          checks.onFailure(failure);
+          controller.error(failure);
+          return;
+        }
         controller.close();
         return;
       }
+
+      if (!checkedStart && value.byteLength > 0) {
+        checkedStart = true;
+        if (checks.rejectMarkupStart && startsLikeMarkup(value)) {
+          const failure = contentFailure(
+            checks.path,
+            'the body starts like an HTML or XML page, not a model file'
+          );
+          checks.onFailure(failure);
+          controller.error(failure);
+          return;
+        }
+      }
+
       received += value.byteLength;
-      onBytes(received);
+      checks.onBytes(received);
       controller.enqueue(value);
     },
     cancel(reason) {
@@ -401,4 +471,129 @@ function bucket(context: DownloadContext, name: string): Promise<ModelCache> {
 function contentTypeOf(response: Response): Record<string, string> | undefined {
   const type = response.headers.get('content-type');
   return type === null || type === '' ? undefined : { 'Content-Type': type };
+}
+
+/** How much of a `.json` file may be buffered to check that it parses. */
+const MAX_JSON_CHECK_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Media types that mean a gateway or captive portal answered, not the mirror.
+ *
+ * JSON never legitimately arrives as HTML; neither do model weights.
+ */
+const MARKUP_TYPES = new Set(['text/html', 'application/xhtml+xml', 'text/xml', 'application/xml']);
+
+/** A response whose bytes are not the file that was asked for. */
+function contentFailure(path: string, detail: string): DownloadError {
+  return new DownloadError(
+    'content',
+    `the download of ${path} is not the file it should be: ${detail}`
+  );
+}
+
+/** The response's media type, without parameters and lowercased. */
+function mediaTypeOf(response: Response): string | undefined {
+  const type = response.headers.get('content-type');
+  if (type === null) return undefined;
+  const [mediaType] = type.split(';');
+  const trimmed = mediaType?.trim().toLowerCase() ?? '';
+  return trimmed === '' ? undefined : trimmed;
+}
+
+/**
+ * The length the response declared, when that number describes the body.
+ *
+ * `Content-Length` counts the bytes on the wire. A `Content-Encoding` means the
+ * body was compressed, so the decoded byte count is legitimately different and
+ * the header cannot be used as a check.
+ */
+function declaredLength(response: Response): number | undefined {
+  const encoding = response.headers.get('content-encoding')?.trim().toLowerCase();
+  if (encoding !== undefined && encoding !== '' && encoding !== 'identity') return undefined;
+
+  const value = response.headers.get('content-length');
+  if (value === null) return undefined;
+  const length = Number(value);
+  return Number.isSafeInteger(length) && length >= 0 ? length : undefined;
+}
+
+/**
+ * Whether a `.json` file can be buffered for the parse check.
+ *
+ * The parse needs the whole body, and these files are normally a few megabytes.
+ * A declared length above the cap is streamed instead: a 300 MB "config.json"
+ * must not be buffered just to prove it is not JSON. An unknown length is
+ * still buffered, because a JSON file that cannot be checked is exactly the
+ * failure this check exists for.
+ */
+function shouldValidateJson(path: string, expectedLength: number | undefined): boolean {
+  return (
+    path.endsWith('.json') &&
+    (expectedLength === undefined || expectedLength <= MAX_JSON_CHECK_BYTES)
+  );
+}
+
+/** Read a response body for a buffered check, keeping read failures network-shaped. */
+async function responseBytes(file: PlannedFile, response: Response): Promise<ArrayBuffer> {
+  try {
+    return await response.arrayBuffer();
+  } catch (error) {
+    throw asDownloadError(error, 'network', `the download of ${file.path} broke off`);
+  }
+}
+
+/** Refuse a body whose size disagrees with the length the source declared. */
+function checkLength(path: string, actual: number, expected: number | undefined): void {
+  if (expected !== undefined && actual !== expected) {
+    throw contentFailure(path, `the body is ${actual} bytes but Content-Length said ${expected}`);
+  }
+}
+
+/** Refuse a `.json` file that does not parse. */
+function checkJson(path: string, buffer: ArrayBuffer): void {
+  try {
+    JSON.parse(new TextDecoder().decode(buffer));
+  } catch {
+    throw contentFailure(path, 'the body is not JSON');
+  }
+}
+
+/** Refuse a binary file that is empty or starts like a page. */
+function checkBinaryStart(path: string, bytes: Uint8Array): void {
+  if (bytes.byteLength === 0) {
+    throw contentFailure(path, 'the body is empty');
+  }
+  if (startsLikeMarkup(bytes)) {
+    throw contentFailure(path, 'the body starts like an HTML or XML page, not a model file');
+  }
+}
+
+/**
+ * Whether a binary body begins like an HTML or XML page.
+ *
+ * ONNX is a protobuf and has no magic number, so this cannot prove a file is a
+ * model. It catches the failure that matters: a gateway or captive portal
+ * answering 200 with a page. A protobuf file starts with a field tag —
+ * `0x08` (`ir_version`) in every ONNX file seen — never with `<`.
+ *
+ * The limits are deliberate and cheap: a page that begins with something else
+ * (a JSON error body, say) passes, and a binary file whose first byte happens
+ * to be `<` is misjudged. The model loader is the authority on the bytes; this
+ * only keeps an obvious page out of the cache.
+ */
+function startsLikeMarkup(bytes: Uint8Array): boolean {
+  let index = 0;
+  // A UTF-8 BOM is legal on a text body and some gateways send one.
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) index = 3;
+  while (index < bytes.length) {
+    const byte = bytes[index];
+    if (byte === undefined) return false;
+    if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) {
+      index += 1;
+      continue;
+    }
+    return byte === 0x3c; // '<'
+  }
+  // All whitespace in the first chunk: nothing to judge yet.
+  return false;
 }

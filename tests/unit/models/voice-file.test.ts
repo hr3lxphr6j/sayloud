@@ -78,4 +78,51 @@ describe('readStyleVector', () => {
       )
     ).rejects.toThrow('is not a style vector');
   });
+
+  it('writes a voice pulled from the network back into the cache', async () => {
+    // `kokoro-js` looks the voice up in this bucket with the same key, so a
+    // fetched voice that is not written back is downloaded again on every
+    // document load.
+    const stored = new Map<string, ArrayBuffer>();
+    const openCache = vi.fn(async () => ({
+      match: async (key: string) =>
+        stored.has(key) ? responseOf(stored.get(key) as ArrayBuffer) : undefined,
+      delete: async (key: string) => stored.delete(key),
+      put: async (key: string, response: Response) => {
+        stored.set(key, await response.arrayBuffer());
+      },
+    }));
+
+    const vector = await readStyleVector(
+      'af_heart',
+      'the-key',
+      async () => undefined,
+      async () => responseOf(new ArrayBuffer(8)),
+      openCache
+    );
+
+    expect(vector.byteLength).toBe(8);
+    expect(openCache).toHaveBeenCalledWith('kokoro-voices');
+    expect(stored.get('the-key')?.byteLength).toBe(8);
+  });
+
+  it('still returns the vector when writing it back fails', async () => {
+    const openCache = async () => ({
+      match: async () => undefined,
+      delete: async () => false,
+      put: async () => {
+        throw new Error('quota exceeded');
+      },
+    });
+
+    const vector = await readStyleVector(
+      'af_heart',
+      'the-key',
+      async () => undefined,
+      async () => responseOf(new ArrayBuffer(8)),
+      openCache
+    );
+
+    expect(vector.byteLength).toBe(8);
+  });
 });

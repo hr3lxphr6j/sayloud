@@ -115,6 +115,19 @@ describe('clearCache', () => {
       open: () => {
         throw new Error('the disk is gone');
       },
+      // The cache rebuilds a database it cannot open; the rebuild is a no-op
+      // here, so the second open fails the same way and that is what is
+      // reported.
+      deleteDatabase: () => {
+        const request = {
+          error: null,
+          onsuccess: null as (() => void) | null,
+          onerror: null as ((event: Event) => void) | null,
+          onblocked: null as ((event: Event) => void) | null,
+        };
+        setTimeout(() => request.onsuccess?.(), 0);
+        return request;
+      },
     } as unknown as IDBFactory;
     const { runtime, sent } = fakeRuntime();
 

@@ -21,6 +21,12 @@ const TIMINGS: WordTiming[] = [{ charStart: 0, charEnd: 5, startMs: 0, endMs: 40
 
 const DAY = 24 * 60 * 60 * 1000;
 
+/** The schema `cache-manager` writes, mirrored for the raw-access helpers. */
+const DB_NAME = 'test-cache';
+const DB_VERSION = 2;
+const AUDIO = 'audio';
+const META = 'meta';
+
 /** A record written the way L2 writes one, for the raw-write helper below. */
 function storedRecord(key: string, bytes: number, timestamp: number): Record<string, unknown> {
   return { key, audio: new ArrayBuffer(bytes), mime: 'audio/mpeg', durationMs: 1000, timestamp };
@@ -43,27 +49,50 @@ function memoryFactory(): IDBFactory {
  *
  * A browser can refuse the store — a full disk, a private window, another
  * document holding an upgrade open — and the cache has to report it rather
- * than hang.
+ * than hang. The counters say what the recovery did: a store that cannot be
+ * opened is deleted and rebuilt once, a store that is merely blocked is not.
  */
-function failingFactory(mode: 'error' | 'blocked'): IDBFactory {
-  const request = {
-    error: mode === 'error' ? new Error('the disk is full') : null,
-    onsuccess: null as (() => void) | null,
-    onerror: null as ((event: Event) => void) | null,
-    onblocked: null as ((event: Event) => void) | null,
-    onupgradeneeded: null as (() => void) | null,
+function failingFactory(mode: 'error' | 'blocked'): {
+  factory: IDBFactory;
+  state: { opens: number; deletes: number };
+} {
+  const state = { opens: 0, deletes: 0 };
+
+  const failingOpen = () => {
+    state.opens++;
+    const request = {
+      error: mode === 'error' ? new Error('the disk is full') : null,
+      onsuccess: null as (() => void) | null,
+      onerror: null as ((event: Event) => void) | null,
+      onblocked: null as ((event: Event) => void) | null,
+      onupgradeneeded: null as (() => void) | null,
+    };
+
+    // The caller attaches its handlers synchronously after this returns.
+    setTimeout(() => {
+      if (mode === 'error') request.onerror?.(new Event('error'));
+      else request.onblocked?.(new Event('blocked'));
+    }, 0);
+    return request;
   };
 
   return {
-    open: () => {
-      // The caller attaches its handlers synchronously after this returns.
-      setTimeout(() => {
-        if (mode === 'error') request.onerror?.(new Event('error'));
-        else request.onblocked?.(new Event('blocked'));
-      }, 0);
-      return request;
-    },
-  } as unknown as IDBFactory;
+    state,
+    factory: {
+      open: failingOpen,
+      deleteDatabase: () => {
+        state.deletes++;
+        const request = {
+          error: null,
+          onsuccess: null as (() => void) | null,
+          onerror: null as ((event: Event) => void) | null,
+          onblocked: null as ((event: Event) => void) | null,
+        };
+        setTimeout(() => request.onsuccess?.(), 0);
+        return request;
+      },
+    } as unknown as IDBFactory,
+  };
 }
 
 /**
@@ -71,31 +100,71 @@ function failingFactory(mode: 'error' | 'blocked'): IDBFactory {
  *
  * Nothing in fake-indexeddb simulates a store that cannot grow, or one that
  * cannot be read, and the recovery paths are only reachable by refusing a
- * request the way a browser does. `refusePuts` counts writes that fail with
+ * request the way a browser does. `refuseWrites` counts writes that fail with
  * `QuotaExceededError`; `measureUnreadable` makes every read-only transaction
- * fail, which is the only way to leave `init()` half done.
+ * fail, which is the only way to leave `init()` half done; `failMetaWrites`
+ * refuses the summary half of a write for a reason that is not about space.
  *
  * The returned `state` is shared with every connection the factory opens, so a
  * test can also arm a failure after seeding a record.
  */
 function brokenFactory(
   inner: IDBFactory,
-  options: { refusePuts?: number; measureUnreadable?: boolean } = {}
-): { factory: IDBFactory; state: { puts: number } } {
-  const state = { puts: options.refusePuts ?? 0 };
+  options: { refuseWrites?: number; measureUnreadable?: boolean; failMetaWrites?: boolean } = {}
+): { factory: IDBFactory; state: { writes: number } } {
+  const state = { writes: options.refuseWrites ?? 0 };
+
+  const cursor = (value: IDBCursorWithValue): IDBCursorWithValue =>
+    new Proxy(value, {
+      get(target, key) {
+        if (key === 'update') {
+          return (next: unknown): IDBRequest => {
+            if (state.writes > 0) {
+              state.writes--;
+              // A refusal happens instead of the write, never alongside it.
+              throw quotaError();
+            }
+            return target.update(next);
+          };
+        }
+        return member(target, key);
+      },
+    });
+
+  // `touch()` refreshes the summary through a cursor, so a refusal has to be
+  // reachable from `cursor.update` as well as from `store.put`.
+  const cursorRequest = (req: IDBRequest<IDBCursorWithValue | null>): IDBRequest =>
+    new Proxy(req, {
+      get(target, key) {
+        if (key !== 'result') return member(target, key);
+        const row = member(target, key) as IDBCursorWithValue | null;
+        return row ? cursor(row) : row;
+      },
+      set(target, key, value) {
+        return Reflect.set(target, key, value);
+      },
+    });
 
   const objectStore = (store: IDBObjectStore): IDBObjectStore =>
     new Proxy(store, {
       get(target, key) {
         if (key === 'put') {
           return (value: unknown, keyPath?: IDBValidKey): IDBRequest => {
-            if (state.puts > 0) {
-              state.puts--;
-              // A refusal happens instead of the write, never alongside it.
+            if (options.failMetaWrites && target.name === META) {
+              throw new Error('the summary could not be stored');
+            }
+            if (state.writes > 0) {
+              state.writes--;
               throw quotaError();
             }
             return target.put(value, keyPath);
           };
+        }
+        if (key === 'openCursor') {
+          const open = member(target, key) as (
+            ...args: unknown[]
+          ) => IDBRequest<IDBCursorWithValue | null>;
+          return (...args: unknown[]) => cursorRequest(open(...args));
         }
         return member(target, key);
       },
@@ -144,6 +213,117 @@ function brokenFactory(
   };
 }
 
+/**
+ * The real factory, recording which store each read touches.
+ *
+ * Counting is the only way to see from the outside that the byte total came
+ * from the summary rows: opening a cursor over `audio` looks the same as
+ * opening one over `meta` unless someone writes it down.
+ */
+function recordingFactory(inner: IDBFactory): { factory: IDBFactory; reads: string[] } {
+  const reads: string[] = [];
+  const counting = ['get', 'getAll', 'getAllKeys', 'count', 'openCursor', 'openKeyCursor'];
+
+  const objectStore = (store: IDBObjectStore): IDBObjectStore =>
+    new Proxy(store, {
+      get(target, key) {
+        if (typeof key === 'string' && counting.includes(key)) {
+          const read = member(target, key) as (...args: unknown[]) => unknown;
+          return (...args: unknown[]) => {
+            reads.push(`${target.name}:${key}`);
+            return read(...args);
+          };
+        }
+        return member(target, key);
+      },
+    });
+
+  const transaction = (tx: IDBTransaction): IDBTransaction =>
+    new Proxy(tx, {
+      get(target, key) {
+        if (key === 'objectStore') {
+          return (name: string): IDBObjectStore => objectStore(target.objectStore(name));
+        }
+        return member(target, key);
+      },
+    });
+
+  const database = (db: IDBDatabase): IDBDatabase =>
+    new Proxy(db, {
+      get(target, key) {
+        if (key === 'transaction') {
+          return (names: string | string[], mode?: IDBTransactionMode): IDBTransaction =>
+            transaction(target.transaction(names, mode));
+        }
+        return member(target, key);
+      },
+    });
+
+  return {
+    reads,
+    factory: {
+      open: (name: string, version?: number): IDBOpenDBRequest =>
+        new Proxy(inner.open(name, version), {
+          get(target, key) {
+            if (key !== 'result') return member(target, key);
+            const opened = member(target, key) as IDBDatabase | null;
+            return opened ? database(opened) : opened;
+          },
+          set(target, key, value) {
+            return Reflect.set(target, key, value);
+          },
+        }),
+      deleteDatabase: inner.deleteDatabase.bind(inner),
+    } as unknown as IDBFactory,
+  };
+}
+
+/**
+ * The real factory, failing a versionchange transaction partway through.
+ *
+ * An upgrade can die halfway — a corrupted record, a browser that refuses the
+ * transaction — and when it does the open request errors and leaves a database
+ * that can never be opened again. `options.always` fails every attempt; without
+ * it only the first, which is what a successful rebuild looks like.
+ */
+function abortingUpgradeFactory(
+  inner: IDBFactory,
+  options: { always?: boolean } = {}
+): { factory: IDBFactory; state: { opens: number; deletes: number; failures: number } } {
+  const state = { opens: 0, deletes: 0, failures: 0 };
+  const failing = () => options.always === true || state.failures === 0;
+
+  return {
+    state,
+    factory: {
+      open: (name: string, version?: number): IDBOpenDBRequest => {
+        state.opens++;
+        const request = inner.open(name, version);
+        return new Proxy(request, {
+          set(target, key, value) {
+            if (key === 'onupgradeneeded' && failing()) {
+              state.failures++;
+              target.onupgradeneeded = (event: IDBVersionChangeEvent) => {
+                // Let the upgrade create its stores and start copying, then
+                // fail: the transaction aborts exactly as it would on a real
+                // error, and nothing it wrote survives.
+                (value as (e: IDBVersionChangeEvent) => void)(event);
+                throw new Error('the upgrade failed');
+              };
+              return true;
+            }
+            return Reflect.set(target, key, value);
+          },
+        });
+      },
+      deleteDatabase: (name: string): IDBOpenDBRequest => {
+        state.deletes++;
+        return inner.deleteDatabase(name);
+      },
+    } as unknown as IDBFactory,
+  };
+}
+
 /** A property of an IndexedDB object, with its methods bound to the real one. */
 function member(target: object, key: string | symbol): unknown {
   const value = Reflect.get(target, key, target);
@@ -158,33 +338,163 @@ function quotaError(): Error {
 }
 
 /**
- * Write a record around the cache's API.
+ * The schema a cache of the given version leaves on disk.
  *
- * A half-migrated database, or one written by an older version, is the only
- * way to reach the read-side validation.
+ * Version 1 is what an older extension wrote: one `audio` store with a
+ * timestamp index. Version 2 adds `meta` and drops the audio index. Opening an
+ * existing database at a lower version throws, so callers writing through this
+ * helper use the current version and the migration tests ask for 1 explicitly.
  */
+async function openRaw(
+  factory: IDBFactory,
+  dbName: string,
+  version = DB_VERSION
+): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const open = factory.open(dbName, version);
+    open.onupgradeneeded = () => {
+      const db = open.result;
+      if (!db.objectStoreNames.contains(AUDIO)) {
+        const store = db.createObjectStore(AUDIO, { keyPath: 'key' });
+        if (version < 2) store.createIndex('timestamp', 'timestamp');
+      }
+      if (version >= 2 && !db.objectStoreNames.contains(META)) {
+        db.createObjectStore(META, { keyPath: 'key' }).createIndex('timestamp', 'timestamp');
+      }
+    };
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+    open.onblocked = () => reject(new Error('the store is blocked'));
+  });
+}
+
+/** Run one transaction to completion; the fill callback issues the requests. */
+function runTransaction(
+  db: IDBDatabase,
+  stores: string[],
+  fill: (tx: IDBTransaction) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, 'readwrite');
+    fill(tx);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/** Write one audio row the way a version 1 cache would have. */
+async function writeV1(
+  factory: IDBFactory,
+  dbName: string,
+  record: Record<string, unknown>
+): Promise<void> {
+  const db = await openRaw(factory, dbName, 1);
+  await runTransaction(db, [AUDIO], (tx) => {
+    tx.objectStore(AUDIO).put(record);
+  });
+  db.close();
+}
+
+/** The summary a record of these bytes and this age would have. */
+function summaryOf(record: Record<string, unknown>): Record<string, unknown> {
+  return {
+    key: record.key,
+    bytes: record.audio instanceof ArrayBuffer ? record.audio.byteLength : 0,
+    timestamp: typeof record.timestamp === 'number' ? record.timestamp : 0,
+  };
+}
+
+/** Write a record around the cache's API, both stores in one transaction. */
 async function writeRaw(
   factory: IDBFactory,
   dbName: string,
   record: Record<string, unknown>
 ): Promise<void> {
-  const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const open = factory.open(dbName, 1);
-    open.onupgradeneeded = () => {
-      const store = open.result.createObjectStore('audio', { keyPath: 'key' });
-      store.createIndex('timestamp', 'timestamp');
-    };
-    open.onsuccess = () => resolve(open.result);
-    open.onerror = () => reject(open.error);
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction('audio', 'readwrite');
-    tx.objectStore('audio').put(record);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+  const db = await openRaw(factory, dbName);
+  await runTransaction(db, [AUDIO, META], (tx) => {
+    tx.objectStore(AUDIO).put(record);
+    tx.objectStore(META).put(summaryOf(record));
   });
   db.close();
+}
+
+/** Write an audio row with no summary beside it, the way a bug would. */
+async function writeAudioOnly(
+  factory: IDBFactory,
+  dbName: string,
+  record: Record<string, unknown>
+): Promise<void> {
+  const db = await openRaw(factory, dbName);
+  await runTransaction(db, [AUDIO], (tx) => {
+    tx.objectStore(AUDIO).put(record);
+  });
+  db.close();
+}
+
+/** The primary keys a store holds, sorted. */
+async function keysOf(factory: IDBFactory, dbName: string, store: string): Promise<string[]> {
+  const db = await openRaw(factory, dbName);
+  const request = db.transaction(store, 'readonly').objectStore(store).getAllKeys();
+  const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  db.close();
+  return keys.map(String).sort();
+}
+
+/** One audio record, read around the cache's API. */
+async function readAudioRecord(
+  factory: IDBFactory,
+  dbName: string,
+  key: string
+): Promise<Record<string, unknown> | undefined> {
+  const db = await openRaw(factory, dbName);
+  const request = db.transaction(AUDIO, 'readonly').objectStore(AUDIO).get(key);
+  const record = await new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  db.close();
+  return record;
+}
+
+/** Every summary row, keyed by entry key. */
+async function readMeta(
+  factory: IDBFactory,
+  dbName: string
+): Promise<Record<string, Record<string, unknown>>> {
+  const db = await openRaw(factory, dbName);
+  const request = db.transaction(META, 'readonly').objectStore(META).getAll();
+  const rows = await new Promise<Record<string, unknown>[]>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  db.close();
+
+  const keyed: Record<string, Record<string, unknown>> = {};
+  for (const row of rows) keyed[String(row.key)] = row;
+  return keyed;
+}
+
+/** The index names a store carries. */
+async function indexesOf(factory: IDBFactory, dbName: string, store: string): Promise<string[]> {
+  const db = await openRaw(factory, dbName);
+  const names = Array.from(db.transaction(store, 'readonly').objectStore(store).indexNames);
+  db.close();
+  return names.sort();
+}
+
+/**
+ * The two stores must describe the same entries.
+ *
+ * A key in `audio` without a summary is uncounted and un-evictable; a summary
+ * without audio is bytes the cache reports for nothing. Every path that reads
+ * or writes either store keeps them in one transaction, so they agree.
+ */
+async function expectConsistentStores(factory: IDBFactory, dbName = DB_NAME): Promise<void> {
+  expect(await keysOf(factory, dbName, META)).toEqual(await keysOf(factory, dbName, AUDIO));
 }
 
 /** Empty the store behind a cache's back, the way the settings panel does. */
@@ -261,9 +571,11 @@ describe('L1Cache', () => {
 
 describe('L2Cache', () => {
   let cache: L2Cache;
+  let factory: IDBFactory;
 
   beforeEach(() => {
-    cache = new L2Cache({ factory: memoryFactory(), dbName: 'test-cache' });
+    factory = memoryFactory();
+    cache = new L2Cache({ factory, dbName: DB_NAME });
   });
 
   // Tests here freeze `Date.now` to order entries; leaving that mock behind
@@ -280,6 +592,7 @@ describe('L2Cache', () => {
     expect(stored?.durationMs).toBe(1234);
     expect(stored?.audio.byteLength).toBe(16);
     expect(stored?.timings).toEqual(TIMINGS);
+    await expectConsistentStores(factory);
   });
 
   it('omits timings when the provider reported none', async () => {
@@ -297,6 +610,7 @@ describe('L2Cache', () => {
 
     expect(cache.size).toBe(16);
     expect(cache.entryCount).toBe(2);
+    await expectConsistentStores(factory);
   });
 
   it('does not double count a key that is replaced', async () => {
@@ -305,6 +619,7 @@ describe('L2Cache', () => {
 
     expect(cache.size).toBe(8);
     expect(cache.entryCount).toBe(1);
+    await expectConsistentStores(factory);
   });
 
   it('measures an existing database when it opens', async () => {
@@ -319,6 +634,77 @@ describe('L2Cache', () => {
     expect(second.size).toBe(8);
     expect(second.entryCount).toBe(1);
     expect((await second.get('a'))?.audio.byteLength).toBe(8);
+    await expectConsistentStores(factory);
+  });
+
+  it('measures only the summaries, never the audio records', async () => {
+    const inner = memoryFactory();
+    const seed = new L2Cache({ factory: inner, dbName: DB_NAME });
+    await seed.put('a', result(8));
+    await seed.put('b', result(16));
+    seed.close();
+
+    const { factory, reads } = recordingFactory(inner);
+    const cache = new L2Cache({ factory, dbName: DB_NAME });
+    await cache.init();
+    const afterInit = [...reads];
+    const usage = await cache.usage();
+
+    expect(usage).toEqual({ bytes: 24, entries: 2 });
+    // Counting is the whole job: the audio buffers must stay on disk. On a full
+    // cache this was hundreds of megabytes deserialized on every panel open.
+    expect(reads.filter((read) => read.startsWith(`${AUDIO}:`))).toEqual([]);
+    // It measured, rather than skipping the pass and trusting a counter.
+    expect(afterInit.length).toBeGreaterThan(0);
+    expect(afterInit.every((read) => read.startsWith(`${META}:`))).toBe(true);
+  });
+
+  it('copies a version 1 store into the summaries', async () => {
+    const clock = { now: 90 * DAY };
+    vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    const factory = memoryFactory();
+    const old = clock.now - 5 * DAY;
+    await writeV1(factory, DB_NAME, storedRecord('a', 8, old));
+    await writeV1(factory, DB_NAME, storedRecord('b', 16, old + 1_000));
+    // A row with no usable key: `get()` cannot address it and the old measure
+    // never counted its key, so the migration reclaims it instead of leaving
+    // an entry nothing can ever find.
+    await writeV1(factory, DB_NAME, { key: 42, audio: new ArrayBuffer(32), timestamp: old });
+
+    const cache = new L2Cache({ factory, dbName: DB_NAME });
+    await cache.init();
+
+    expect(await readMeta(factory, DB_NAME)).toEqual({
+      a: { key: 'a', bytes: 8, timestamp: old },
+      b: { key: 'b', bytes: 16, timestamp: old + 1_000 },
+    });
+    expect(await keysOf(factory, DB_NAME, AUDIO)).toEqual(['a', 'b']);
+    // The audio store's index has no reader left; the summary's has the only one.
+    expect(await indexesOf(factory, DB_NAME, AUDIO)).toEqual([]);
+    expect(await indexesOf(factory, DB_NAME, META)).toEqual(['timestamp']);
+
+    // The same bytes the old measure reported, the same entries, still readable.
+    expect(cache.size).toBe(24);
+    expect(cache.entryCount).toBe(2);
+    expect(await cache.usage()).toEqual({ bytes: 24, entries: 2 });
+    expect((await cache.get('a'))?.audio.byteLength).toBe(8);
+    expect((await cache.get('b'))?.audio.byteLength).toBe(16);
+    await expectConsistentStores(factory);
+  });
+
+  it('treats an audio row without a summary as a miss and reclaims it', async () => {
+    const factory = memoryFactory();
+    await writeAudioOnly(factory, DB_NAME, storedRecord('orphan', 8, Date.now()));
+
+    const cache = new L2Cache({ factory, dbName: DB_NAME });
+    expect(await cache.get('orphan')).toBeUndefined();
+
+    // Nothing counts or evicts a row with no summary, so keeping it would be
+    // uncounted bytes on disk forever.
+    expect(await keysOf(factory, DB_NAME, AUDIO)).toEqual([]);
+    expect(cache.size).toBe(0);
+    expect(cache.entryCount).toBe(0);
+    expect(await cache.usage()).toEqual({ bytes: 0, entries: 0 });
   });
 
   it('empties on clear', async () => {
@@ -328,6 +714,7 @@ describe('L2Cache', () => {
     expect(await cache.get('a')).toBeUndefined();
     expect(cache.size).toBe(0);
     expect(cache.entryCount).toBe(0);
+    await expectConsistentStores(factory);
   });
 
   it('drops malformed records instead of failing', async () => {
@@ -361,7 +748,13 @@ describe('L2Cache', () => {
 
   it('counts a stored record it cannot measure as zero bytes', async () => {
     const factory = memoryFactory();
-    await writeRaw(factory, 'test-cache', { key: 'bad', audio: 'not audio' });
+    // The timestamp is what keeps the record from being swept as ancient on
+    // open; what it cannot do is make the audio parse.
+    await writeRaw(factory, 'test-cache', {
+      key: 'bad',
+      audio: 'not audio',
+      timestamp: Date.now(),
+    });
 
     const cache = new L2Cache({ factory, dbName: 'test-cache' });
     await cache.init();
@@ -442,17 +835,32 @@ describe('L2Cache', () => {
 
     // The budget is not the size the browser is willing to store: this write is
     // refused for space while the store is well under `maxBytes`.
-    const { factory, state } = brokenFactory(inner, { refusePuts: 1 });
+    const { factory, state } = brokenFactory(inner, { refuseWrites: 1 });
     const cache = new L2Cache({ factory, dbName: 'test-cache', maxBytes: 100 });
 
     await cache.put('warm', result(8));
 
-    expect(state.puts).toBe(0);
+    expect(state.writes).toBe(0);
     expect((await cache.get('warm'))?.audio.byteLength).toBe(8);
     // Room was made by dropping the coldest entry, not the sentence just spoken.
     expect(await cache.get('cold')).toBeUndefined();
     expect(cache.entryCount).toBe(1);
     expect(cache.size).toBe(8);
+    await expectConsistentStores(inner);
+  });
+
+  it('stores nothing when the summary cannot be written', async () => {
+    const inner = memoryFactory();
+    const { factory } = brokenFactory(inner, { failMetaWrites: true });
+    const cache = new L2Cache({ factory, dbName: DB_NAME });
+
+    await expect(cache.put('a', result(8))).rejects.toThrow('the summary could not be stored');
+
+    // The audio was written first, but it was written in the same transaction:
+    // the failure rolled it back, so no record is left uncounted.
+    expect(await keysOf(inner, DB_NAME, AUDIO)).toEqual([]);
+    expect(await keysOf(inner, DB_NAME, META)).toEqual([]);
+    expect(cache.size).toBe(0);
   });
 
   it('returns a record even when its freshness cannot be written', async () => {
@@ -462,11 +870,41 @@ describe('L2Cache', () => {
     await cache.put('a', result(8));
 
     // The read is a read; only the timestamp it would refresh is lost.
-    state.puts = 1;
+    state.writes = 1;
 
     expect((await cache.get('a'))?.audio.byteLength).toBe(8);
-    expect(state.puts).toBe(0);
+    expect(state.writes).toBe(0);
     expect(warn).toHaveBeenCalled();
+  });
+
+  it('evicts by the summary timestamp, so an entry that was read survives', async () => {
+    const clock = { now: 1_000 };
+    vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    const factory = memoryFactory();
+    const cache = new L2Cache({ factory, dbName: DB_NAME, maxBytes: 20 });
+
+    await cache.put('a', result(8));
+    clock.now += 1_000;
+    await cache.put('b', result(8));
+
+    clock.now += 1_000;
+    expect(await cache.get('a')).toBeDefined();
+
+    // The read moved the summary's timestamp and left the audio alone: the
+    // record is not rewritten to carry a timestamp no path reads any more.
+    const meta = await readMeta(factory, DB_NAME);
+    expect(meta.a).toMatchObject({ bytes: 8, timestamp: clock.now });
+    expect(meta.b).toMatchObject({ bytes: 8, timestamp: 2_000 });
+    expect(await readAudioRecord(factory, DB_NAME, 'a')).not.toHaveProperty('timestamp');
+
+    clock.now += 1_000;
+    await cache.put('c', result(8));
+
+    // Coldest first: `b` was never read, `a` was, so `a` outlives it.
+    expect(await cache.get('a')).toBeDefined();
+    expect(await cache.get('b')).toBeUndefined();
+    expect(cache.size).toBe(16);
+    await expectConsistentStores(factory);
   });
 
   it('lets another document upgrade the store', async () => {
@@ -477,7 +915,7 @@ describe('L2Cache', () => {
     // A newer version only opens once every older connection has let go; a
     // connection that holds on blocks it for as long as this document lives.
     const upgrade = new Promise<void>((resolve, reject) => {
-      const open = factory.open('test-cache', 2);
+      const open = factory.open('test-cache', 3);
       open.onupgradeneeded = () => {};
       open.onsuccess = () => {
         open.result.close();
@@ -489,22 +927,61 @@ describe('L2Cache', () => {
     await upgrade;
   });
 
-  it('reports a database that cannot be opened', async () => {
-    const cache = new L2Cache({ factory: failingFactory('error'), dbName: 'test-cache' });
+  it('rebuilds a database whose upgrade failed, and only once', async () => {
+    const inner = memoryFactory();
+    const { factory, state } = abortingUpgradeFactory(inner);
+    const cache = new L2Cache({ factory, dbName: DB_NAME });
+
+    await expect(cache.init()).resolves.toBeUndefined();
+    await cache.put('a', result(8));
+
+    // The store is disposable: one rebuild, and the cache works again.
+    expect((await cache.get('a'))?.audio.byteLength).toBe(8);
+    expect(state.opens).toBe(2);
+    expect(state.deletes).toBe(1);
+    expect(state.failures).toBe(1);
+    await expectConsistentStores(inner);
+  });
+
+  it('gives up after rebuilding a database that fails to upgrade again', async () => {
+    const { factory, state } = abortingUpgradeFactory(memoryFactory(), { always: true });
+    const cache = new L2Cache({ factory, dbName: DB_NAME });
+
+    await expect(cache.init()).rejects.toThrow(/abort/i);
+
+    // One rebuild, never a loop: a store that cannot be built is reported.
+    expect(state.opens).toBe(2);
+    expect(state.deletes).toBe(1);
+    expect(state.failures).toBe(2);
+  });
+
+  it('rebuilds a database that cannot be opened, once', async () => {
+    const { factory, state } = failingFactory('error');
+    const cache = new L2Cache({ factory, dbName: 'test-cache' });
 
     await expect(cache.init()).rejects.toThrow('the disk is full');
+
+    expect(state.opens).toBe(2);
+    expect(state.deletes).toBe(1);
   });
 
   it('reports a database another document is holding open', async () => {
-    const cache = new L2Cache({ factory: failingFactory('blocked'), dbName: 'test-cache' });
+    const { factory, state } = failingFactory('blocked');
+    const cache = new L2Cache({ factory, dbName: 'test-cache' });
 
     await expect(cache.init()).rejects.toThrow('blocked by another open document');
+
+    // A blocked open is not a broken store, and deleting it would block on the
+    // same document that is holding it.
+    expect(state.opens).toBe(1);
+    expect(state.deletes).toBe(0);
   });
 
   it('prunes the oldest entries when it runs out of budget', async () => {
     const clock = { now: 1_000 };
     vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
-    const small = new L2Cache({ factory: memoryFactory(), dbName: 'test-cache', maxBytes: 10 });
+    const factory = memoryFactory();
+    const small = new L2Cache({ factory, dbName: 'test-cache', maxBytes: 10 });
 
     await small.put('a', result(6));
     clock.now += 1_000;
@@ -514,6 +991,7 @@ describe('L2Cache', () => {
     expect(await small.get('b')).toBeDefined();
     expect(small.size).toBe(6);
     expect(small.entryCount).toBe(1);
+    await expectConsistentStores(factory);
   });
 
   it('reports the usage of the store as it is on disk', async () => {
@@ -586,6 +1064,7 @@ describe('L2Cache', () => {
     expect(await cache.get('new')).toBeDefined();
     expect(cache.size).toBe(16);
     expect(cache.entryCount).toBe(1);
+    await expectConsistentStores(factory);
   });
 
   it('drops month-old entries as it opens', async () => {
@@ -602,6 +1081,7 @@ describe('L2Cache', () => {
     expect(await cache.get('fresh')).toBeDefined();
     expect(cache.size).toBe(8);
     expect(cache.entryCount).toBe(1);
+    await expectConsistentStores(factory);
   });
 
   it('keeps an entry that is read, even when it was written long ago', async () => {
@@ -620,6 +1100,7 @@ describe('L2Cache', () => {
     // still nine days old, and four of those days of reads would count for it.
     expect(await cache.get('read')).toBeDefined();
     expect(cache.entryCount).toBe(1);
+    await expectConsistentStores(factory);
   });
 });
 

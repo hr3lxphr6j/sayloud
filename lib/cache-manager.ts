@@ -36,16 +36,25 @@ const DEFAULT_MAX_L2_BYTES = 200 * 1024 * 1024;
 const EXPIRED_ENTRY_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 const DB_NAME = 'sayloud-cache';
-const DB_VERSION = 1;
+/**
+ * The schema version.
+ *
+ * Version 2 split the store in two: `audio` holds the bytes a read returns, and
+ * `meta` holds one small row per entry — its size and when it was last used.
+ * Counting and eviction only ever read `meta`, so the cache's bookkeeping no
+ * longer has to deserialize every audio buffer to work.
+ */
+const DB_VERSION = 2;
 const STORE = 'audio';
+const META_STORE = 'meta';
 const TIMESTAMP_INDEX = 'timestamp';
 
 /**
- * The record L2 stores.
+ * The record `audio` stores: the bytes, and what is needed to hand them back.
  *
- * `timestamp` exists so the store can be pruned oldest-first; it is written on
- * every put and refreshed on every hit, so an entry that keeps being read
- * outlives one that was synthesized once and never needed again.
+ * The timestamp lives in `meta` from version 2 on. It cannot live here: a read
+ * refreshes it without rewriting the audio, and a stale copy beside the bytes
+ * would be sorted on as if it were the truth.
  */
 interface L2Entry {
   key: string;
@@ -53,6 +62,19 @@ interface L2Entry {
   mime: string;
   durationMs: number;
   timings?: WordTiming[];
+}
+
+/**
+ * The record `meta` stores: one small row per audio record.
+ *
+ * `bytes` is the audio's size as `storedBytes()` measures it, so the total the
+ * cache reports is the total a pass over the audio records would have produced.
+ * `timestamp` is when the entry was last written or read, and the index on it
+ * turns "the coldest entry" into a cursor's first row instead of a full scan.
+ */
+interface MetaEntry {
+  key: string;
+  bytes: number;
   timestamp: number;
 }
 
@@ -217,15 +239,25 @@ export class L2Cache {
   async get(key: string): Promise<SynthesisResult | undefined> {
     return this.serial(async () => {
       const db = await this.ready();
-      const entry = await this.read(db, key);
+      const { entry, meta } = await this.read(db, key);
       const result = toResult(entry);
       if (!result || !entry) return undefined;
 
+      if (!meta) {
+        // An audio row with no summary is one no path in this file writes: a
+        // put and a delete touch both stores in the same transaction. Only a
+        // bug or a hand-edited database can produce one, and since the summary
+        // is what this cache counts and evicts by, the row is unreachable —
+        // treat it as a miss and reclaim the space.
+        await this.deleteEntry(db, key);
+        return undefined;
+      }
+
       // A hit is the entry being used, and `prune()` evicts by last use, so the
-      // timestamp is refreshed. Only the timestamp, and only best effort: the
-      // record is already in hand, and a read must not fail because the store
-      // would not take the freshness mark.
-      await this.touch(db, entry);
+      // timestamp is refreshed. Only `meta`'s timestamp, and only best effort:
+      // the record is already in hand, and a read must not fail because the
+      // store would not take the freshness mark.
+      await this.touch(db, key);
       return result;
     });
   }
@@ -243,11 +275,15 @@ export class L2Cache {
         audio: result.audio,
         mime: result.mime,
         durationMs: result.durationMs,
-        timestamp: Date.now(),
       };
       if (result.timings) entry.timings = result.timings;
+      const meta: MetaEntry = {
+        key,
+        bytes: result.audio.byteLength,
+        timestamp: Date.now(),
+      };
 
-      await this.write(db, entry);
+      await this.write(db, entry, meta);
 
       // The counters move only once the record is committed: a transaction that
       // aborted has to leave `bytes` describing what is really on disk.
@@ -262,9 +298,10 @@ export class L2Cache {
   async clear(): Promise<void> {
     await this.serial(async () => {
       const db = await this.ready();
-      const tx = db.transaction(STORE, 'readwrite');
+      const tx = db.transaction([STORE, META_STORE], 'readwrite');
       const done = transactionDone(tx);
-      await request(tx.objectStore(STORE).clear());
+      tx.objectStore(STORE).clear();
+      tx.objectStore(META_STORE).clear();
       await done;
 
       this.bytes = 0;
@@ -310,8 +347,7 @@ export class L2Cache {
    *
    * `init()` has already measured, and every later mutation keeps these true, so
    * a caller that only wants to show a number does not pay for a second pass
-   * over every record — which, with a full cache, means re-reading hundreds of
-   * megabytes of audio.
+   * over the summary store.
    */
   counters(): { bytes: number; entries: number } {
     return { bytes: this.bytes, entries: this.keys.size };
@@ -320,10 +356,10 @@ export class L2Cache {
   /**
    * Drop every entry last touched more than `olderThanMs` ago.
    *
-   * The timestamp index is ordered, so the scan stops at the first entry that
-   * is recent enough instead of walking the whole store. Records written
-   * without a timestamp are not in the index and cannot expire; `put()` always
-   * writes one.
+   * The summary's timestamp index is ordered, so the scan stops at the first
+   * entry that is recent enough instead of walking the whole store. A summary
+   * with no usable timestamp sorts as 0 and is swept on the first pass; only a
+   * hand-edited store can hold one, since `put()` always writes a timestamp.
    */
   async expire(olderThanMs: number): Promise<void> {
     await this.serial(async () => {
@@ -360,13 +396,25 @@ export class L2Cache {
     return run;
   }
 
-  /** Read one record, without taking a write lock for a read. */
-  private async read(db: IDBDatabase, key: string): Promise<L2Entry | undefined> {
-    const tx = db.transaction(STORE, 'readonly');
+  /**
+   * Read one record and its summary, without taking a write lock for a read.
+   *
+   * Both requests are issued together: a transaction may commit as soon as it
+   * has no outstanding request, and a second request started only after the
+   * first one came back is not something every engine keeps the transaction
+   * alive for.
+   */
+  private async read(
+    db: IDBDatabase,
+    key: string
+  ): Promise<{ entry: L2Entry | undefined; meta: MetaEntry | undefined }> {
+    const tx = db.transaction([STORE, META_STORE], 'readonly');
     const done = transactionDone(tx);
-    const entry = await request<L2Entry | undefined>(tx.objectStore(STORE).get(key));
+    const stored = request<L2Entry | undefined>(tx.objectStore(STORE).get(key));
+    const summary = request<MetaEntry | undefined>(tx.objectStore(META_STORE).get(key));
+    const [entry, meta] = await Promise.all([stored, summary]);
     await done;
-    return entry;
+    return { entry, meta };
   }
 
   /**
@@ -374,19 +422,41 @@ export class L2Cache {
    *
    * A transaction of its own, and best effort: the read has already succeeded,
    * and a store that will not take the write only makes the entry look older
-   * than it is. Another connection can delete the record in between; writing it
-   * back is harmless — it is the same bytes under the same key, and the next
-   * `usage()` measures what is really there.
+   * than it is. It writes the summary alone — the audio is not touched, which is
+   * the whole point of keeping the two apart.
+   *
+   * A cursor, rather than a plain `put`, so a summary another connection deleted
+   * in between is not resurrected as a row with no audio behind it.
    */
-  private async touch(db: IDBDatabase, entry: L2Entry): Promise<void> {
+  private async touch(db: IDBDatabase, key: string): Promise<void> {
     try {
-      const tx = db.transaction(STORE, 'readwrite');
+      const tx = db.transaction(META_STORE, 'readwrite');
       const done = transactionDone(tx);
-      entry.timestamp = Date.now();
-      tx.objectStore(STORE).put(entry);
+      const cursor = tx.objectStore(META_STORE).openCursor(key);
+      cursor.onsuccess = () => {
+        const row = cursor.result;
+        if (!row) return;
+        const meta = row.value as MetaEntry;
+        row.update({ key: meta.key, bytes: meta.bytes, timestamp: Date.now() });
+      };
       await done;
     } catch (error) {
       console.warn('[SayLoud] cannot refresh a cached entry', error);
+    }
+  }
+
+  /** Remove one entry from both stores, in one transaction. */
+  private async deleteEntry(db: IDBDatabase, key: string): Promise<void> {
+    try {
+      const tx = db.transaction([STORE, META_STORE], 'readwrite');
+      const done = transactionDone(tx);
+      tx.objectStore(STORE).delete(key);
+      tx.objectStore(META_STORE).delete(key);
+      await done;
+    } catch (error) {
+      // The record is unusable either way; failing the read over the cleanup
+      // would only turn a miss into an error.
+      console.warn('[SayLoud] cannot remove an unusable cached entry', error);
     }
   }
 
@@ -399,31 +469,58 @@ export class L2Cache {
    * recovery IndexedDB offers; a second refusal is reported, because retrying
    * into the same wall is not.
    */
-  private async write(db: IDBDatabase, entry: L2Entry): Promise<void> {
+  private async write(db: IDBDatabase, entry: L2Entry, meta: MetaEntry): Promise<void> {
     try {
-      await this.writeIn(db, entry);
+      await this.writeIn(db, entry, meta);
     } catch (error) {
       if (!isQuotaError(error)) throw error;
-      await this.evict(db, entry.audio.byteLength);
-      await this.writeIn(db, entry);
+      await this.evict(db, meta.bytes);
+      await this.writeIn(db, entry, meta);
     }
   }
 
-  private async writeIn(db: IDBDatabase, entry: L2Entry): Promise<void> {
-    const tx = db.transaction(STORE, 'readwrite');
+  private async writeIn(db: IDBDatabase, entry: L2Entry, meta: MetaEntry): Promise<void> {
+    const tx = db.transaction([STORE, META_STORE], 'readwrite');
     const done = transactionDone(tx);
-    await request(tx.objectStore(STORE).put(entry));
+    try {
+      // Both stores in the same transaction: no reader may find the bytes and
+      // the bookkeeping out of step, not even after a crash in between.
+      tx.objectStore(STORE).put(entry);
+      tx.objectStore(META_STORE).put(meta);
+    } catch (error) {
+      // A browser that refuses the write synchronously (Chrome reports a full
+      // disk either way) must not leave the half-built transaction to commit
+      // on its own.
+      abortQuietly(tx);
+      // The abort is no longer awaited; it must not surface as an unhandled
+      // rejection on top of the error the caller already gets.
+      done.catch(() => undefined);
+      throw error;
+    }
     await done;
   }
 
-  private open(): Promise<IDBDatabase> {
-    return new Promise((resolve, reject) => {
-      const open = this.factory.open(this.dbName, DB_VERSION);
+  /**
+   * Open the database, rebuilding it once if that fails.
+   *
+   * A version change that aborts — a half-written schema, a corrupted record, a
+   * browser that refuses the transaction — leaves a database this code can
+   * never open again, so a failed open deletes it and starts over: everything
+   * in here is disposable, and losing it costs a re-synthesis, not data. Only
+   * once, and never for `blocked`: another document holding the database open
+   * is not a broken store, and deleting it would block on the same document.
+   */
+  private open(attempt = 0): Promise<IDBDatabase> {
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
+      let open: IDBOpenDBRequest;
+      try {
+        open = this.factory.open(this.dbName, DB_VERSION);
+      } catch (error) {
+        reject(error);
+        return;
+      }
 
-      open.onupgradeneeded = () => {
-        const store = open.result.createObjectStore(STORE, { keyPath: 'key' });
-        store.createIndex(TIMESTAMP_INDEX, 'timestamp');
-      };
+      open.onupgradeneeded = (event) => upgrade(open, event);
       open.onsuccess = () => {
         const db = open.result;
         // Another document wants to upgrade or delete the store: this
@@ -436,8 +533,26 @@ export class L2Cache {
         resolve(db);
       };
       open.onerror = () => reject(open.error ?? new Error('the audio cache could not be opened'));
-      open.onblocked = () =>
-        reject(new Error('the audio cache is blocked by another open document'));
+      open.onblocked = () => reject(new BlockedError());
+    });
+
+    return opening.catch(async (error: unknown) => {
+      if (error instanceof BlockedError || attempt > 0) throw error;
+      await this.deleteDatabase();
+      return this.open(attempt + 1);
+    });
+  }
+
+  /** Drop the whole database, so the next open builds the schema from zero. */
+  private deleteDatabase(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const request = this.factory.deleteDatabase(this.dbName);
+      request.onsuccess = () => resolve();
+      request.onerror = () =>
+        reject(request.error ?? new Error('the audio cache could not be deleted'));
+      // Waiting here would wait for the document that is holding the database
+      // open; the failure being recovered from is already the answer.
+      request.onblocked = () => reject(new BlockedError());
     });
   }
 
@@ -448,11 +563,17 @@ export class L2Cache {
     for (const key of measured.keys) this.keys.add(key);
   }
 
-  /** Every stored key and the total size, for the in-memory counters. */
+  /**
+   * Every stored key and the total size, for the in-memory counters.
+   *
+   * The summary rows carry both facts, so this pass reads kilobytes rather than
+   * the whole cache: opening the settings panel on a full store used to mean
+   * deserializing every audio buffer just to add up their lengths.
+   */
   private async measure(db: IDBDatabase): Promise<{ bytes: number; keys: string[] }> {
-    const tx = db.transaction(STORE, 'readonly');
+    const tx = db.transaction(META_STORE, 'readonly');
     const done = transactionDone(tx);
-    const cursor = tx.objectStore(STORE).openCursor();
+    const cursor = tx.objectStore(META_STORE).openCursor();
 
     let bytes = 0;
     const keys: string[] = [];
@@ -463,7 +584,7 @@ export class L2Cache {
           resolve();
           return;
         }
-        bytes += storedBytes(row.value);
+        bytes += metaBytes(row.value);
         const key = storedKey(row.value);
         if (key !== null) keys.push(key);
         row.continue();
@@ -479,14 +600,14 @@ export class L2Cache {
   private async pruneIn(db: IDBDatabase): Promise<void> {
     if (this.bytes <= this.maxBytes) return;
 
-    const tx = db.transaction(STORE, 'readwrite');
+    const tx = db.transaction([STORE, META_STORE], 'readwrite');
     const done = transactionDone(tx);
     const evicted = await this.deleteOldestWhile(
       tx,
       // The bytes freed so far are not subtracted yet — they are only really
       // gone once the transaction commits — so the running total is offset by
       // them for the length of the scan.
-      (_value, freed) => this.bytes - freed <= this.maxBytes
+      (_meta, freed) => this.bytes - freed <= this.maxBytes
     );
     await done;
     this.forget(evicted);
@@ -495,18 +616,18 @@ export class L2Cache {
   /** Drop the entries last touched more than `olderThanMs` ago. */
   private async expireIn(db: IDBDatabase, olderThanMs: number): Promise<void> {
     const cutoff = Date.now() - olderThanMs;
-    const tx = db.transaction(STORE, 'readwrite');
+    const tx = db.transaction([STORE, META_STORE], 'readwrite');
     const done = transactionDone(tx);
-    const evicted = await this.deleteOldestWhile(tx, (value) => timestampOf(value) >= cutoff);
+    const evicted = await this.deleteOldestWhile(tx, (meta) => timestampOf(meta) >= cutoff);
     await done;
     this.forget(evicted);
   }
 
   /** Drop the coldest entries until at least `size` bytes have been freed. */
   private async evict(db: IDBDatabase, size: number): Promise<void> {
-    const tx = db.transaction(STORE, 'readwrite');
+    const tx = db.transaction([STORE, META_STORE], 'readwrite');
     const done = transactionDone(tx);
-    const evicted = await this.deleteOldestWhile(tx, (_value, freed) => freed >= size);
+    const evicted = await this.deleteOldestWhile(tx, (_meta, freed) => freed >= size);
     await done;
     this.forget(evicted);
   }
@@ -520,13 +641,16 @@ export class L2Cache {
   /**
    * Delete entries from the oldest end until `stop` is satisfied.
    *
-   * Both eviction paths walk the timestamp index from the same end and do the
-   * same bookkeeping, and differ only in when to stop — a cut-off age for
+   * Both eviction paths walk the summary's timestamp index from the same end and
+   * do the same bookkeeping, and differ only in when to stop — a cut-off age for
    * `expire()`, the size budget for `prune()` — so only that lives with the
    * caller. `stop` is asked before every row, including the first, which is what
    * makes an entry that is already recent enough end the scan where it stands;
    * it is also told how many bytes the scan has already deleted, so a budget
    * check can count them before they are committed.
+   *
+   * The summary row is the order and the size; the audio row is only deleted,
+   * never read. Both go in the same transaction, so an entry is never half gone.
    *
    * Nothing is subtracted from the counters here: a deletion is only real once
    * the transaction that made it commits, and a transaction can abort. The rows
@@ -534,9 +658,10 @@ export class L2Cache {
    */
   private async deleteOldestWhile(
     tx: IDBTransaction,
-    stop: (value: unknown, freedBytes: number) => boolean
+    stop: (meta: unknown, freedBytes: number) => boolean
   ): Promise<{ bytes: number; keys: string[] }> {
-    const cursor = tx.objectStore(STORE).index(TIMESTAMP_INDEX).openCursor();
+    const cursor = tx.objectStore(META_STORE).index(TIMESTAMP_INDEX).openCursor();
+    const audio = tx.objectStore(STORE);
     const evicted = { bytes: 0, keys: [] as string[] };
 
     await new Promise<void>((resolve, reject) => {
@@ -546,9 +671,12 @@ export class L2Cache {
           resolve();
           return;
         }
-        evicted.bytes += storedBytes(row.value);
+        evicted.bytes += metaBytes(row.value);
         const key = storedKey(row.value);
-        if (key !== null) evicted.keys.push(key);
+        if (key !== null) {
+          evicted.keys.push(key);
+          audio.delete(key);
+        }
         row.delete();
         row.continue();
       };
@@ -801,6 +929,107 @@ function timestampOf(value: unknown): number {
   if (typeof value !== 'object' || value === null) return 0;
   const timestamp = (value as { timestamp?: unknown }).timestamp;
   return typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : 0;
+}
+
+/** How many audio bytes a record holds; 0 for one with no audio in it. */
+function metaBytes(value: unknown): number {
+  if (typeof value !== 'object' || value === null) return 0;
+  const bytes = (value as { bytes?: unknown }).bytes;
+  return typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0 ? bytes : 0;
+}
+
+/**
+ * The schema, run inside the versionchange transaction the open request owns.
+ *
+ * Everything here — the stores, the indexes, and the copy of the old records —
+ * is one transaction: it either commits whole or leaves the database as it was,
+ * which is what lets `open()` retry from a known state.
+ */
+function upgrade(request: IDBOpenDBRequest, event: IDBVersionChangeEvent): void {
+  const db = request.result;
+  const tx = request.transaction;
+  if (!tx) throw new Error('the audio cache upgrade has no transaction');
+
+  const audio =
+    event.oldVersion < 1 ? db.createObjectStore(STORE, { keyPath: 'key' }) : tx.objectStore(STORE);
+  const meta =
+    event.oldVersion < 2
+      ? db.createObjectStore(META_STORE, { keyPath: 'key' })
+      : tx.objectStore(META_STORE);
+
+  if (event.oldVersion >= 2) return;
+
+  meta.createIndex(TIMESTAMP_INDEX, 'timestamp');
+  // Ordering lives in `meta` from version 2 on. The audio store's index would
+  // be a second copy of the same fact that nothing refreshes any more, so it is
+  // dropped rather than left to mislead whoever reads the schema next.
+  if (audio.indexNames.contains(TIMESTAMP_INDEX)) audio.deleteIndex(TIMESTAMP_INDEX);
+  if (event.oldVersion === 1) backfillMeta(audio, meta);
+}
+
+/**
+ * Copy one summary row per existing audio record into `meta`.
+ *
+ * The cursor holds one record at a time: the point of the split is not to load
+ * a full cache into memory, and that includes the upgrade. The size comes from
+ * `storedBytes()`, the measure a version 1 cache used, and the timestamp from
+ * the record's own field, so the first prune after upgrading orders the entries
+ * exactly as the old one would have. A missing timestamp becomes 0, which the
+ * sweep on open treats as ancient: an entry of unknown age in a disposable
+ * cache is not worth keeping, and only a hand-edited record has one.
+ *
+ * A row whose key is not a non-empty string cannot be returned by `get()` and is
+ * not counted by `measure()`, so it is deleted here instead of being copied into
+ * a summary nothing can address. The audio store's value is left as it is;
+ * rewriting hundreds of megabytes just to drop a now-unused timestamp field
+ * would defeat the purpose of the upgrade.
+ *
+ * Errors are left to propagate: an exception in a request handler aborts the
+ * versionchange transaction, and `open()` turns that into a rebuild.
+ */
+function backfillMeta(audio: IDBObjectStore, meta: IDBObjectStore): void {
+  const cursor = audio.openCursor();
+  cursor.onsuccess = () => {
+    const row = cursor.result;
+    if (!row) return;
+
+    const key = storedKey(row.value);
+    if (key === null) {
+      row.delete();
+      row.continue();
+      return;
+    }
+
+    const summary: MetaEntry = {
+      key,
+      bytes: storedBytes(row.value),
+      timestamp: timestampOf(row.value),
+    };
+    meta.put(summary);
+    row.continue();
+  };
+}
+
+/**
+ * Abort a transaction that is already doomed.
+ *
+ * The transaction may have finished on its own between the failure and this
+ * call, and aborting a finished transaction throws.
+ */
+function abortQuietly(tx: IDBTransaction): void {
+  try {
+    tx.abort();
+  } catch {
+    // Nothing left to roll back.
+  }
+}
+
+/** Another document is holding the database open, so the upgrade cannot run. */
+class BlockedError extends Error {
+  constructor() {
+    super('the audio cache is blocked by another open document');
+    this.name = 'BlockedError';
+  }
 }
 
 function request<T>(req: IDBRequest<T>): Promise<T> {

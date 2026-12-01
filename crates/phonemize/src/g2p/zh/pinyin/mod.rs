@@ -6,7 +6,23 @@
 //! is deliberately literal rather than tidy: `pinyin-pro`'s answer depends on
 //! details that look like implementation noise and are not, so the code below
 //! follows its steps in its order and the data below is its own data, extracted
-//! by `scripts/generate/gen-pinyin-pro-data.mjs`.
+//! by `scripts/generate/gen-pinyin-pro-data.mjs` and compiled into the static
+//! tables below by `build.rs`.
+//!
+//! # Where the tables live
+//!
+//! The four `data/pinyin-*.txt` files are compiled at *build* time into a
+//! `PinyinData` in `.rodata`: a 448-word bitmap for `U+3000..=U+9FFF`, a sorted
+//! list for the characters outside it, a forward trie over the phrase patterns,
+//! and one pool holding every reading those name. Nothing is parsed on first use,
+//! so the first Chinese sentence pays no cold start and the module holds no table
+//! on the heap — the trade the hash-map version made, and the reason this one
+//! keeps its word: `ChinesePinyin::new()` is `Self`.
+//!
+//! The compiler is shared with the build script by path (`schema.rs` and
+//! `compiler.rs`), which is what lets the unit tests compile a miniature
+//! dictionary in memory and read it with the same `engine.rs` that reads the
+//! shipped table.
 //!
 //! # Which reading a character gets
 //!
@@ -25,11 +41,11 @@
 //! Three things in the segmentation are easy to get wrong, and all three are
 //! reproduced exactly:
 //!
-//! - **The automaton is not needed, but its *order* is.** A pattern is a suffix
-//!   of the text ending at the current position, so looking up the last *n*
-//!   characters for *n* from the longest pattern downwards finds exactly the
-//!   patterns the automaton's failure links would, in the same order. That order
-//!   decides which of two equal-probability segmentations wins.
+//! - **The trie is walked forwards, the DP backwards.** A phrase starts at a
+//!   position rather than ending at one, so the patterns that begin at a
+//!   character are the trie path below it, in ascending length. Offering them
+//!   longest first is the order the reference's automaton produces, and it is
+//!   what decides which of two equal-probability segmentations wins.
 //! - **Probabilities are compared with a scaled exponent, not as magnitudes.**
 //!   `maxProbability` multiplies probabilities along the text, rescales anything
 //!   below `1e-300` by `1e300` and counts the rescales in `decimal`, then
@@ -39,9 +55,8 @@
 //!   candidate `decimal: 0` instead of the suffix's count, so once the suffix has
 //!   been rescaled every position before it prefers an unread character to a
 //!   phrase (the first 银行行长 of twenty repetitions comes out `xing2 chang2`).
-//!   `ChinesePinyin::segment` carries the count, as the pattern candidate
-//!   does; `a_long_run_keeps_the_phrases_at_its_start` is the case that shows
-//!   it.
+//!   The engine carries the count, as the pattern candidate does;
+//!   `a_long_run_keeps_the_phrases_at_its_start` is the case that shows it.
 //! - **一, 不, 了 and 々 are read by rule, not from the table.** 一 before a
 //!   fourth tone is `yí`; between two of the same character it loses its tone
 //!   altogether; 了 with no Chinese character before it is `liǎo`; 々 repeats the
@@ -70,25 +85,20 @@
 //! been deleted.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
-/// `DICT1`, inverted: one line per character, its readings in priority order.
-const CHARACTERS: &str = include_str!("../../../data/pinyin-chars.txt");
-/// `DICT2`–`DICT5` plus the numeral rule table.
-const PHRASES: &str = include_str!("../../../data/pinyin-phrases.txt");
-/// The 一/不/了/々 rules, precomputed.
-const SPECIAL: &str = include_str!("../../../data/pinyin-special.txt");
-/// Pinyin to IPA, with a `0` where the tone goes.
-const SYLLABLES: &str = include_str!("../../../data/pinyin-syllables.txt");
+use schema::PinyinData;
 
-/// `Probability.DICT` — what a phrase from `DICT2`–`DICT5` is worth.
-const PROBABILITY_DICT: f64 = 2e-8;
-/// `Probability.Rule` — what a numeral rule is worth. Lower, so a dictionary
-/// phrase wins where both cover the same characters.
-const PROBABILITY_RULE: f64 = 1e-12;
-/// `Probability.Unknown` — what a character no pattern covers is worth.
-const PROBABILITY_UNKNOWN: f64 = 1e-13;
+/// The compiler, so the tests can compile a miniature dictionary in memory.
+#[cfg(test)]
+pub(crate) mod compiler;
+/// The lookup and segmentation engine over `&PinyinData`.
+mod engine;
+/// The shape of the compiled tables. Pure `std`, shared with `build.rs`.
+pub(crate) mod schema;
+/// The tables `build.rs` compiled from `data/pinyin-*.txt`.
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/pinyin_generated.rs"));
+}
 
 /// `TONE_MAPPING` from `chinese.ts`, indexed by tone number.
 ///
@@ -259,10 +269,9 @@ impl PinyinError {
 
 /// Chinese text to pinyin and to IPA.
 ///
-/// Cheap to construct and cheap to copy: it is a handle on tables that are parsed
-/// once for the whole process, on the first call that needs them. The tables are
-/// ~3 MB of hash maps, so a build that never sees Chinese never pays for them —
-/// the same trade the English backend makes with its dictionary.
+/// Free to construct and free to copy: it is a zero-sized handle on the tables
+/// `build.rs` compiled into `.rodata`, so there is nothing to parse, nothing to
+/// keep alive across calls, and nothing to share.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ChinesePinyin;
 
@@ -280,8 +289,9 @@ impl ChinesePinyin {
     /// `None` for a character `pinyin-pro` does not know, which includes every
     /// non-Chinese character.
     pub fn char_to_pinyin(&self, character: char) -> Option<&'static str> {
-        self.first_reading(character)
-            .map(|reading| reading.toneless())
+        let data = self.data();
+        engine::first_reading(data, character)
+            .map(|reading| split_reading(data.syllables[reading as usize]).0)
     }
 
     /// Every character's reading, in order, with the phrase and tone rules
@@ -294,42 +304,11 @@ impl ChinesePinyin {
     /// anything was lost — see [`ChinesePinyin::han_to_ipa`], which does exactly
     /// that check and refuses.
     pub fn readings(&self, text: &str) -> Vec<Option<Syllable>> {
-        let characters: Vec<(usize, char)> = text.char_indices().collect();
-        let selected = self.segment(text, &characters);
-
-        let mut readings: Vec<Option<Syllable>> = vec![None; characters.len()];
-        let mut selected_index = 0;
-        let mut at = 0;
-
-        while at < characters.len() {
-            // A pattern the segmentation chose starts here, or this character is
-            // read on its own. The chosen patterns do not overlap and come in
-            // order, so one index into them is enough.
-            let matched = selected
-                .get(selected_index)
-                .filter(|pattern| pattern.start == at)
-                .copied();
-
-            if let Some(pattern) = matched {
-                let length = pattern.readings.split(' ').count();
-                for (offset, reading) in pattern.readings.split(' ').enumerate() {
-                    if let Some(slot) = readings.get_mut(at + offset) {
-                        *slot = Some(Syllable(reading));
-                    }
-                }
-                at += length;
-                selected_index += 1;
-                continue;
-            }
-
-            let character = characters[at].1;
-            let previous = at.checked_sub(1).map(|index| characters[index].1);
-            let next = characters.get(at + 1).map(|(_, character)| *character);
-            readings[at] = self.special_reading(character, previous, next);
-            at += 1;
-        }
-
-        readings
+        let data = self.data();
+        engine::readings(data, text)
+            .into_iter()
+            .map(|reading| reading.map(|index| Syllable(data.syllables[index as usize])))
+            .collect()
     }
 
     /// The readings of every character that has one, in order.
@@ -382,7 +361,7 @@ impl ChinesePinyin {
         // The table first, then the tone — the same order as the JavaScript, and
         // it decides which of the two is reported for a syllable that is wrong in
         // both ways.
-        let template = self.tables().syllables.get(key.as_ref()).ok_or_else(|| {
+        let template = engine::ipa_template(self.data(), key.as_ref()).ok_or_else(|| {
             PinyinError::UnknownSyllable {
                 syllable: key.into_owned(),
                 text: context.to_string(),
@@ -548,6 +527,11 @@ impl ChinesePinyin {
 
     // ------------------------------------------------------------- internals
 
+    /// The tables, compiled into `.rodata` by `build.rs`.
+    fn data(&self) -> &'static PinyinData<'static> {
+        &generated::GENERATED_PINYIN_DATA
+    }
+
     /// The IPA for every syllable given, in order.
     ///
     /// The three public forms above differ in where the syllables come from and
@@ -563,215 +547,6 @@ impl ChinesePinyin {
             .iter()
             .map(|syllable| self.syllable_to_ipa(syllable.as_ref(), text))
             .collect()
-    }
-
-    /// The tables, parsed on first use.
-    fn tables(&self) -> &'static Tables {
-        TABLES.get_or_init(Tables::load)
-    }
-
-    /// The reading `pinyin-pro` gives a character on its own.
-    fn first_reading(&self, character: char) -> Option<Syllable> {
-        self.tables()
-            .characters
-            .get(&character)
-            .and_then(|readings| readings.split(' ').next())
-            .map(Syllable)
-    }
-
-    /// A character no chosen phrase covers.
-    ///
-    /// The order is `pinyin-pro`'s `getProcessFuncs`: 々, then 了, then 一/不, then
-    /// the table. Each rule returns early, so 々 never reaches the sandhi rules
-    /// even though it is in neither list.
-    fn special_reading(
-        &self,
-        character: char,
-        previous: Option<char>,
-        next: Option<char>,
-    ) -> Option<Syllable> {
-        let special = &self.tables().special;
-
-        // 々 is the reduplication mark: it is read as the character before it.
-        if character == '々' {
-            return previous
-                .and_then(|before| self.first_reading(before))
-                .or_else(|| special.default.get(&character).copied());
-        }
-
-        // 了 with no Chinese character before it is liǎo rather than the neutral
-        // `le` the table gives it first. The check is on the *character*, not on
-        // the reading: `pinyin-pro` asks whether the previous position is in the
-        // dictionary at all.
-        if character == '了' && previous.is_none_or(|before| self.first_reading(before).is_none())
-        {
-            return special.default.get(&character).copied();
-        }
-
-        if let Some(rules) = special.sandhi.get(&character) {
-            // 看一看, 去不去: between two of the same character, no tone at all.
-            // Checked before the tone rule, and the middle character has to be one
-            // the dictionary knows — otherwise 一 and 不 would change tone on the
-            // strength of a repeated non-Chinese character.
-            let repeated = previous.is_some()
-                && previous == next
-                && previous.is_some_and(|before| self.first_reading(before).is_some());
-            if repeated {
-                return special.neutral.get(&character).copied();
-            }
-
-            // Otherwise the tone comes from the *next* character's own first
-            // reading — not from the reading it ends up with in context, which is
-            // what makes this a local rule in `pinyin-pro` too.
-            if let Some(follower) = next {
-                if !special.ignored.contains(&(character, follower)) {
-                    let tone = self
-                        .first_reading(follower)
-                        .and_then(|reading| reading.tone());
-                    if let Some(tone) = tone {
-                        if let Some((_, reading)) = rules.iter().find(|(value, _)| *value == tone) {
-                            return Some(*reading);
-                        }
-                    }
-                }
-            }
-        }
-
-        self.first_reading(character)
-    }
-
-    /// The phrases `pinyin-pro`'s automaton would match, in its order.
-    ///
-    /// A pattern is a suffix of the text ending at `end`, so for each end this
-    /// walks the possible lengths from the longest pattern down and looks each
-    /// one up. That is the automaton's failure chain — longest match first, then
-    /// each shorter suffix that is also a pattern — with a hash lookup instead of
-    /// a trie. The order matters: the segmentation below breaks ties in favour of
-    /// whichever candidate it is offered later.
-    fn matches(&self, text: &str, characters: &[(usize, char)]) -> Vec<Match> {
-        let tables = self.tables();
-        let mut matches = Vec::new();
-
-        for end in 0..characters.len() {
-            let longest = tables.max_phrase_chars.min(end + 1);
-            for length in (1..=longest).rev() {
-                let start = end + 1 - length;
-                let (offset, character) = characters[end];
-                let phrase = &text[characters[start].0..offset + character.len_utf8()];
-                if let Some(pattern) = tables.phrases.get(phrase) {
-                    matches.push(Match {
-                        start,
-                        end,
-                        readings: pattern.readings,
-                        probability: pattern.probability,
-                    });
-                }
-            }
-        }
-
-        matches
-    }
-
-    /// `pinyin-pro`'s `maxProbability`: which non-overlapping phrases to read.
-    ///
-    /// A dynamic program over the text, from the end backwards, keeping for each
-    /// position the best segmentation of the text from there on. The state is
-    /// `(decimal, probability)` rather than a bare probability because the
-    /// products underflow: on a long sentence every candidate would be zero and
-    /// every segmentation would tie. `decimal` counts the times the probability
-    /// has been rescaled by `1e300`, so a *smaller* `decimal` means a larger
-    /// probability, and it is compared first.
-    fn segment(&self, text: &str, characters: &[(usize, char)]) -> Vec<Match> {
-        let matches = self.matches(text, characters);
-        let length = characters.len();
-        if length == 0 {
-            return Vec::new();
-        }
-
-        // The end of the text, and the only state with a probability of 1.
-        let terminal = State {
-            probability: 1.0,
-            decimal: 0,
-            pattern: None,
-            next_index: length,
-        };
-        let mut states: Vec<Option<State>> = vec![None; length];
-
-        // Consumed from the back, because the loop below visits end positions
-        // from the end of the text and `maxProbability` matches a pattern by its
-        // end.
-        let mut pattern_index = matches.len() as isize - 1;
-        let mut candidate = (pattern_index >= 0).then(|| matches[pattern_index as usize]);
-
-        for at in (0..length).rev() {
-            let suffix = if at + 1 >= length {
-                terminal
-            } else {
-                // Assigned on the previous turn of this loop, which is why the
-                // loop runs backwards.
-                states[at + 1].expect("every position below the current one is set")
-            };
-            // Where the walk resumes if this position has no pattern of its own:
-            // the next position that does.
-            let next_index = if suffix.pattern.is_some() {
-                at + 1
-            } else {
-                suffix.next_index
-            };
-
-            while let Some(pattern) = candidate {
-                if pattern.end != at {
-                    break;
-                }
-                // `getPatternDecimal` is 0 for every pattern that ships: it is
-                // non-zero only for the custom and surname priorities, and the
-                // surname table is not in the data (see the generator).
-                let state = check_decimal(State {
-                    probability: pattern.probability * suffix.probability,
-                    decimal: suffix.decimal,
-                    pattern: Some(pattern),
-                    next_index,
-                });
-                states[pattern.start] = Some(better(states[pattern.start], state));
-
-                pattern_index -= 1;
-                candidate = (pattern_index >= 0).then(|| matches[pattern_index as usize]);
-            }
-
-            let unknown = check_decimal(State {
-                probability: PROBABILITY_UNKNOWN * suffix.probability,
-                // `pinyin-pro` 3.29.4 passes `0` here and the reference is
-                // wrong: the unknown character's probability is multiplied by
-                // the suffix's, so it carries the suffix's rescale count, as the
-                // pattern candidate above does. With `0`, the first rescale in
-                // the suffix makes every position before it prefer the unknown
-                // candidate regardless of probability — 20 × 银行行长 reads its
-                // *first* 银行行长 as `xing2 chang2`. Deliberate divergence,
-                // pinned by `a_long_run_keeps_the_phrases_at_its_start`.
-                decimal: suffix.decimal,
-                pattern: None,
-                next_index,
-            });
-            states[at] = Some(better(states[at], unknown));
-        }
-
-        let mut selected = Vec::new();
-        let mut at = 0;
-        while at < length {
-            let state = states[at].expect("every position is set");
-            if let Some(pattern) = state.pattern {
-                selected.push(pattern);
-            }
-            // `next_index` is always past `at` — it is either `at + 1` or the next
-            // position that has a pattern — so this terminates. The guard is here
-            // because a loop inside the wasm takes the worker with it.
-            if state.next_index <= at {
-                break;
-            }
-            at = state.next_index;
-        }
-
-        selected
     }
 }
 
@@ -813,231 +588,5 @@ fn words_by_syllables(
     Ok(words)
 }
 
-/// One segmentation candidate.
-#[derive(Debug, Clone, Copy)]
-struct State {
-    probability: f64,
-    /// How many times `probability` has been rescaled by `1e300`. Smaller is
-    /// larger.
-    decimal: i32,
-    /// The pattern that starts here, if one was chosen.
-    pattern: Option<Match>,
-    /// Where the walk goes next.
-    next_index: usize,
-}
-
-/// A phrase pattern the automaton matched.
-#[derive(Debug, Clone, Copy)]
-struct Match {
-    /// The character index it starts at.
-    start: usize,
-    /// The character index it ends at, inclusive. `pinyin-pro` compares on this.
-    end: usize,
-    /// The readings, space-separated, in tone-number form.
-    readings: &'static str,
-    probability: f64,
-}
-
-/// `checkDecimal`: keep the probability out of the subnormal range.
-///
-/// Once, not in a loop, because that is what the original does — and it is
-/// enough: every multiplication is by a value at least `1e-13`, so a single
-/// rescale brings the result back above `1e-300`.
-fn check_decimal(mut state: State) -> State {
-    if state.probability < 1e-300 {
-        state.probability *= 1e300;
-        state.decimal += 1;
-    }
-    state
-}
-
-/// `getMaxProbability`: the better of two states.
-///
-/// Ties go to the candidate, and that is not a detail to tidy away: it decides
-/// which of two equal-probability segmentations is read out, and the candidate
-/// order is fixed by the loop above.
-fn better(existing: Option<State>, candidate: State) -> State {
-    match existing {
-        None => candidate,
-        Some(existing) => {
-            if existing.decimal < candidate.decimal {
-                existing
-            } else if existing.decimal == candidate.decimal {
-                if existing.probability > candidate.probability {
-                    existing
-                } else {
-                    candidate
-                }
-            } else {
-                candidate
-            }
-        }
-    }
-}
-
-/// The 一/不/了/々 rules, as data.
-#[derive(Debug, Default)]
-struct Special {
-    /// `toneSandhiMap`: the reading 一/不 takes before each tone.
-    sandhi: HashMap<char, Vec<(u8, Syllable)>>,
-    /// The 叠词 reading, which has no tone at all.
-    neutral: HashMap<char, Syllable>,
-    /// The reading when no Chinese character comes before.
-    default: HashMap<char, Syllable>,
-    /// Followers that block the sandhi rules.
-    ignored: HashSet<(char, char)>,
-}
-
-/// Every table, parsed once.
-#[derive(Debug)]
-struct Tables {
-    /// `DICT1` inverted: a character's readings, space-separated.
-    characters: HashMap<char, &'static str>,
-    phrases: HashMap<&'static str, Pattern>,
-    syllables: HashMap<&'static str, &'static str>,
-    special: Special,
-    /// The longest phrase, in characters. Bounds the suffix walk.
-    max_phrase_chars: usize,
-}
-
-/// A phrase's readings and what it is worth.
-#[derive(Debug)]
-struct Pattern {
-    readings: &'static str,
-    probability: f64,
-}
-
-impl Tables {
-    /// Parse the embedded data.
-    ///
-    /// **Panics on malformed data, deliberately.** The files are generated by
-    /// `scripts/generate/gen-pinyin-pro-data.mjs` and its `--check` mode is what verifies
-    /// them, so a broken one is a build error rather than a runtime condition;
-    /// returning a `Result` would push a case that cannot happen through every
-    /// caller. The tests construct these tables, so a malformed file fails there
-    /// rather than in the wasm.
-    fn load() -> Self {
-        let characters = CHARACTERS
-            .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(|line| {
-                let (character, readings) = line
-                    .split_once(' ')
-                    .unwrap_or_else(|| panic!("pinyin-chars.txt: no readings on {line:?}"));
-                let mut characters = character.chars();
-                let character = characters.next().expect("a character per line");
-                assert!(
-                    characters.next().is_none(),
-                    "pinyin-chars.txt: {character:?} is more than one character"
-                );
-                (character, readings)
-            })
-            .collect::<HashMap<_, _>>();
-
-        let phrases = PHRASES
-            .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(|line| {
-                let (phrase, rest) = line
-                    .split_once(' ')
-                    .unwrap_or_else(|| panic!("pinyin-phrases.txt: no readings on {line:?}"));
-                let (tag, readings) = rest
-                    .split_once(' ')
-                    .unwrap_or_else(|| panic!("pinyin-phrases.txt: no tag on {line:?}"));
-                let probability = match tag {
-                    "d" => PROBABILITY_DICT,
-                    "r" => PROBABILITY_RULE,
-                    other => panic!("pinyin-phrases.txt: unknown tag {other:?}"),
-                };
-                (
-                    phrase,
-                    Pattern {
-                        readings,
-                        probability,
-                    },
-                )
-            })
-            .collect::<HashMap<_, _>>();
-
-        let syllables = SYLLABLES
-            .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(|line| {
-                let (syllable, ipa) = line
-                    .split_once(' ')
-                    .unwrap_or_else(|| panic!("pinyin-syllables.txt: no IPA on {line:?}"));
-                (syllable, ipa)
-            })
-            .collect::<HashMap<_, _>>();
-
-        let mut special = Special::default();
-        for line in SPECIAL
-            .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        {
-            let fields: Vec<&str> = line.split(' ').collect();
-            match fields.as_slice() {
-                ["s", character, tone, reading] => special
-                    .sandhi
-                    .entry(only(character))
-                    .or_default()
-                    .push((tone.parse().expect("a tone number"), Syllable(reading))),
-                ["n", character, reading] => {
-                    special.neutral.insert(only(character), Syllable(reading));
-                }
-                ["d", character, reading] => {
-                    special.default.insert(only(character), Syllable(reading));
-                }
-                ["x", character, follower] => {
-                    special.ignored.insert((only(character), only(follower)));
-                }
-                other => panic!("pinyin-special.txt: cannot read {other:?}"),
-            }
-        }
-
-        let max_phrase_chars = phrases
-            .keys()
-            .map(|phrase| phrase.chars().count())
-            .max()
-            .expect("the phrase table is not empty");
-
-        Self {
-            characters,
-            phrases,
-            syllables,
-            special,
-            max_phrase_chars,
-        }
-    }
-}
-
-/// The single character of a one-character field.
-fn only(field: &str) -> char {
-    let mut characters = field.chars();
-    let character = characters.next().unwrap_or_else(|| panic!("empty field"));
-    assert!(
-        characters.next().is_none(),
-        "{field:?} is more than one character"
-    );
-    character
-}
-
-/// The tables, shared by every `ChinesePinyin` in the process.
-static TABLES: OnceLock<Tables> = OnceLock::new();
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_syllable_table_spells_its_tone_with_the_placeholder() {
-        // `syllable_to_ipa` substitutes a tone arrow for the table's `0` in one
-        // pass, which is the same string the old `replace('0', …)` followed by
-        // `retone` produced only while a template's tone really is that
-        // placeholder. A template carrying a tone letter of its own would not be
-        // replaced by an arrow, and would reach the tokenizer as a character it
-        // cannot use.
-        assert!(!SYLLABLES.contains('˧'), "a tone letter in the table");
-        assert!(!SYLLABLES.contains('˥'), "a tone letter in the table");
-    }
-}
+mod tests;

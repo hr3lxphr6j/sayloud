@@ -87,7 +87,7 @@
 //!    inventing a rule. The coda is
 //!    also not the whole story for v1.1-zh, whose frontend writes a separate `R`
 //!    phoneme instead (`misaki/zh_frontend.py`); see the note in
-//!    `pinyin.rs::syllable_to_ipa` for what that means for a future port.
+//!    `pinyin::syllable_to_ipa` for what that means for a future port.
 //!    `the_erhua_coda_keeps_the_final_it_joins`.
 //! 3. **A repeat that straddles a sub-word boundary is not a reduplication.**
 //!    `_neural_sandhi` neutralizes the second of two identical characters, and

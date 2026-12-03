@@ -73,7 +73,7 @@ const ROOT = join(HERE, '../..');
 const DATA_DIR = join(ROOT, 'crates', 'phonemize', 'data');
 
 /** The pinyin-pro version these files were extracted from. */
-const EXPECTED_VERSION = '3.29.4';
+const EXPECTED_VERSION = '3.29.5';
 
 /** `Probability.DICT` and `Probability.Rule` (pinyin-pro's `common/constant.mjs`). */
 const DICT_PROBABILITY = 2e-8;

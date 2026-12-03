@@ -2,27 +2,22 @@
  * The README images, and the Chrome Web Store screenshots.
  *
  * Not a test: it drives the same e2e bundle a spec does — a real Chrome, the
- * real extension, the bundled article and the stub TTS server — and writes PNGs
- * into `assets/` and `store-assets/`. Skipped unless `SAYLOUD_CAPTURE=1`, so
- * neither `pnpm test:e2e` nor CI ever writes images.
+ * real extension, the bundled article, a self-contained two-page PDF and the
+ * stub TTS server — and writes PNGs into `assets/` and `store-assets/`. Skipped
+ * unless `SAYLOUD_CAPTURE=1`, so neither `pnpm test:e2e` nor CI ever writes
+ * images.
  *
  *     pnpm capture:screenshots
  *
  * The README images are the raw windows: the page with the reader injected, the
- * side panel at 380×820, the caption window at 420×180. The store images are
- * composed from those at 1280×800 (the size the Chrome Web Store asks for),
- * with the copy the listing will use. Composition happens in a blank page with
- * `setContent` and data URLs, so it needs no image library.
- *
- * Two things about what ends up in the frames. The host page is the test
- * fixture with a stylesheet added below, because the fixture deliberately ships
- * with none — the tests care about extraction and highlighting, not about how
- * the page looks. And the voice is the browser voice, because the images must
- * not depend on an API key or a 92 MB model download. Everything else in them is
- * the real thing, which also means they go stale when the UI moves: re-run the
- * command after a UI change and commit the diff.
+ * built-in PDF viewer reading a document, the side panel tabs, and the caption
+ * window at 420×180. The store images are composed from those at 1280×800 (the
+ * size the Chrome Web Store asks for), with the copy the listing uses.
+ * Composition happens in a blank page with `setContent` and data URLs, so it
+ * needs no image library.
  */
-import { copyFile, mkdir, readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { BrowserContext, Page } from '@playwright/test';
 import { control, expect, test } from './fixtures';
@@ -51,14 +46,21 @@ const ARTICLE_CSS = `
   p { margin: 0 0 1.35em; }
 `;
 
-const PANEL_SIZE = { width: 380, height: 820 };
+const PANEL_SIZES = {
+  Reading: { width: 380, height: 640 },
+  Settings: { width: 380, height: 820 },
+  Models: { width: 380, height: 760 },
+} as const;
 
 /** What each tab has to be showing before its screenshot is worth taking. */
 const TAB_READY = {
   Reading: 'Reading session',
-  Settings: 'Interface language',
+  Settings: 'Voice services',
   Models: 'Download source',
 } as const;
+
+const ATTENTION_PDF = resolve(process.cwd(), 'tests/fixtures/pdf/attention.pdf');
+const HELLO_PDF = resolve(process.cwd(), 'tests/fixtures/pdf/hello.pdf');
 
 /** Start reading with the browser voice, which needs no key and no download. */
 async function startReading(page: Page, activate: () => Promise<void>): Promise<void> {
@@ -77,12 +79,51 @@ async function openPanel(
   tab: keyof typeof TAB_READY
 ): Promise<Page> {
   const panel = await context.newPage();
-  await panel.setViewportSize(PANEL_SIZE);
+  await panel.setViewportSize(PANEL_SIZES[tab]);
   await panel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await panel.getByRole('tab', { name: tab }).click();
   await expect(panel.getByRole('tab', { name: tab })).toHaveAttribute('aria-selected', 'true');
   await expect(panel.getByText(TAB_READY[tab])).toBeVisible();
   return panel;
+}
+
+/** Capture the built-in PDF viewer actively reading and highlighting a paper. */
+async function capturePdfViewer(
+  context: BrowserContext,
+  page: Page,
+  extensionId: string
+): Promise<Buffer> {
+  const pdfPath = existsSync(ATTENTION_PDF) ? ATTENTION_PDF : HELLO_PDF;
+  const expectedWord = existsSync(ATTENTION_PDF) ? 'Attention' : 'Hello';
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`chrome-extension://${extensionId}/pdf-viewer.html`);
+  await page.locator('input[type=file]').setInputFiles(pdfPath);
+  await expect(page.locator('.pdf-text-layer').first()).toContainText(expectedWord, {
+    timeout: 15_000,
+  });
+  await expect(page.locator('.side-player')).toBeVisible();
+  if (await control(page, 'Pause').count()) {
+    await control(page, 'Pause').click();
+  }
+  if (existsSync(ATTENTION_PDF)) {
+    // Zoom in once to fill the viewport cleanly, then click the first sentence of the Abstract
+    await page.getByRole('button', { name: 'Zoom in' }).click();
+    await expect(page.locator('.pdf-text-layer').first()).toContainText('The dominant sequence', {
+      timeout: 10_000,
+    });
+    await page
+      .locator('.pdf-text-layer span span', { hasText: 'The dominant sequence' })
+      .first()
+      .click({ force: true });
+  } else {
+    await control(page, 'Play').click();
+  }
+  await page.mouse.move(0, 0);
+  await expect
+    .poll(() => page.locator('.pdf-highlight-rect').count(), { timeout: 10_000 })
+    .toBeGreaterThan(0);
+  return await screenshotAt2x(context, page, { width: 1280, height: 800 });
 }
 
 /** The window a caption-button click opened, once Chromium has made it. */
@@ -103,13 +144,7 @@ async function captionText(page: Page): Promise<string> {
   }
 }
 
-/**
- * A screenshot at device pixel ratio 2.
- *
- * The composed slides display the caption at roughly 1.3× its CSS size, and a
- * 1× capture would be the one soft image on the page. The panel shots are only
- * ever scaled down, so they stay at 1×.
- */
+/** A screenshot at device pixel ratio 2 for crisp rendering on HiDPI displays. */
 async function screenshotAt2x(
   context: BrowserContext,
   page: Page,
@@ -183,9 +218,42 @@ const PANEL_CSS = `
   }
   .visual { flex: 1; display: flex; align-items: center; justify-content: center; }
   .panel-shot {
-    height: 700px; width: auto; border-radius: 16px;
+    max-height: 700px; width: auto; border-radius: 16px;
     border: 1px solid rgba(0, 0, 0, 0.08);
     box-shadow: 0 30px 70px rgba(0, 45, 110, 0.22), 0 2px 6px rgba(0, 0, 0, 0.08);
+  }
+`;
+
+const PDF_SLIDE_CSS = `
+  body.pdf-slide {
+    display: flex; align-items: center; gap: 48px; padding: 52px 64px;
+    background:
+      radial-gradient(880px 600px at 84% 16%, #e2efff 0%, rgba(226, 239, 255, 0) 64%),
+      linear-gradient(165deg, #fbfdff 0%, #eef5ff 100%);
+  }
+  .copy { width: 420px; flex: none; }
+  .copy .eyebrow { margin-top: 38px; }
+  h1 { margin: 0; font-size: 48px; line-height: 1.06; letter-spacing: -0.025em; }
+  .lede { margin: 18px 0 24px; font-size: 19px; line-height: 1.5; color: #4c4c53; }
+  ul { margin: 0; padding: 0; list-style: none; }
+  li {
+    position: relative; padding-left: 32px; margin: 13px 0;
+    font-size: 18px; line-height: 1.4; color: #313136;
+  }
+  li::before {
+    content: ""; position: absolute; left: 0; top: 3px;
+    width: 20px; height: 20px; border-radius: 50%; background: #0071e3;
+  }
+  li::after {
+    content: ""; position: absolute; left: 6px; top: 8px;
+    width: 8px; height: 5px; border-left: 2px solid #fff; border-bottom: 2px solid #fff;
+    transform: rotate(-45deg);
+  }
+  .pdf-visual { flex: 1; display: flex; align-items: center; justify-content: center; }
+  .pdf-shot {
+    width: 100%; height: auto; border-radius: 14px;
+    border: 1px solid rgba(0, 0, 0, 0.12);
+    box-shadow: 0 28px 66px rgba(0, 35, 90, 0.22), 0 2px 6px rgba(0, 0, 0, 0.08);
   }
 `;
 
@@ -197,7 +265,7 @@ const HERO_CSS = `
     background: linear-gradient(180deg, rgba(255,255,255,0) 28%, rgba(255,255,255,0.97) 50%, #fff 56%);
   }
   .hero .brand { position: absolute; left: 64px; top: 52px; }
-  .hero-copy { position: absolute; left: 64px; bottom: 62px; width: 640px; }
+  .hero-copy { position: absolute; left: 64px; bottom: 62px; width: 660px; }
   .hero-copy .eyebrow { margin-bottom: 14px; }
   h1 { margin: 0; font-size: 58px; line-height: 1.04; letter-spacing: -0.03em; }
   .lede { margin: 18px 0 14px; font-size: 21px; line-height: 1.45; color: #3c3c42; }
@@ -228,14 +296,14 @@ const CAPTION_CSS = `
 const PROMO_CSS = `
   html, body { width: 440px; height: 280px; }
   body.promo {
-    display: flex; align-items: center; gap: 22px; padding: 0 40px;
+    display: flex; align-items: center; gap: 22px; padding: 0 38px;
     background:
       radial-gradient(420px 300px at 88% 6%, #d8ebff 0%, rgba(216, 235, 255, 0) 70%),
       linear-gradient(155deg, #ffffff 0%, #eef5ff 100%);
   }
-  .promo-icon { width: 96px; height: 96px; border-radius: 24px; box-shadow: 0 12px 28px rgba(0, 60, 140, 0.2); }
-  .promo-name { font-size: 42px; font-weight: 700; letter-spacing: -0.03em; line-height: 1.1; }
-  .promo-tag { margin-top: 6px; font-size: 19px; color: #3c3c42; }
+  .promo-icon { width: 92px; height: 92px; border-radius: 22px; box-shadow: 0 12px 28px rgba(0, 60, 140, 0.2); }
+  .promo-name { font-size: 40px; font-weight: 700; letter-spacing: -0.03em; line-height: 1.1; }
+  .promo-tag { margin-top: 6px; font-size: 17px; color: #3c3c42; line-height: 1.35; }
 `;
 
 function slide(styles: string, className: string, body: string): string {
@@ -290,9 +358,6 @@ test.describe('README and Chrome Web Store images', () => {
 
     const options = await context.newPage();
     await options.goto(`chrome-extension://${extensionId}/options.html`);
-    // The Reading tab shows "No provider is configured" until a config exists,
-    // even though the browser voice is the default. Pick it explicitly so the
-    // store screenshot shows the panel as a configured user sees it.
     await options.evaluate(() => {
       const api = (
         globalThis as unknown as {
@@ -303,37 +368,55 @@ test.describe('README and Chrome Web Store images', () => {
     });
     await options.close();
 
+    // 1. Web page reading + side panels + caption window
     await startReading(page, activate);
     await page.screenshot({ path: join(OUT, 'reading.png') });
 
     for (const tab of ['Reading', 'Settings', 'Models'] as const) {
       const panel = await openPanel(context, extensionId, tab);
-      await panel.screenshot({ path: join(OUT, `panel-${tab.toLowerCase()}.png`) });
+      const shot2x = await screenshotAt2x(context, panel, PANEL_SIZES[tab]);
       await panel.close();
+      await writeFile(join(OUT, `panel-${tab.toLowerCase()}.png`), shot2x);
     }
 
     const before = context.pages();
     await control(page, 'Caption window').click();
     const caption = await captionWindow(context, before);
     await expect.poll(() => captionText(caption)).toMatch(/Sentence 1 of \d+/);
-    // Chromium hands Playwright the window as a page with the *browser's*
-    // viewport, so the capture would be the caption centred in 1280x720 of white.
-    // Tell it the size the window was requested at instead.
     await caption.setViewportSize({ width: 420, height: 180 });
-    await caption.screenshot({ path: join(OUT, 'caption.png') });
     const caption2x = await screenshotAt2x(context, caption, { width: 420, height: 180 }).catch(
-      () => null
+      async () => caption.screenshot()
     );
+    await writeFile(join(OUT, 'caption.png'), caption2x);
+    await caption.close();
+  });
 
-    // ---- Chrome Web Store assets -------------------------------------------
+  test('writes pdf and store slides', async ({ context, extensionId, page }) => {
+    const options = await context.newPage();
+    await options.goto(`chrome-extension://${extensionId}/options.html`);
+    await options.evaluate(() => {
+      const api = (
+        globalThis as unknown as {
+          chrome: { storage: { local: { set(items: Record<string, unknown>): Promise<void> } } };
+        }
+      ).chrome;
+      return api.storage.local.set({ 'sayloud:provider-config': { provider: 'browser' } });
+    });
+    await options.close();
+
+    // 2. Built-in PDF viewer reading a paper in a clean browser context
+    const pdfBuffer = await capturePdfViewer(context, page, extensionId);
+    await writeFile(join(OUT, 'pdf.png'), pdfBuffer);
+
+    // ---- Chrome Web Store assets (exact 5-slide 1280x800 set) --------------
     await mkdir(STORE_SHOTS, { recursive: true });
+    await rm(join(STORE_SHOTS, '02-controls.png'), { force: true });
     await copyFile(join(process.cwd(), 'public/icon-128.png'), join(STORE, 'icon-128.png'));
 
     const icon = await dataUrl(join(process.cwd(), 'public/icon-128.png'));
     const reading = await dataUrl(join(OUT, 'reading.png'));
-    const captionShot = caption2x
-      ? `data:image/png;base64,${caption2x.toString('base64')}`
-      : await dataUrl(join(OUT, 'caption.png'));
+    const pdfShot = await dataUrl(join(OUT, 'pdf.png'));
+    const captionShot = await dataUrl(join(OUT, 'caption.png'));
 
     await compose(
       context,
@@ -345,42 +428,49 @@ test.describe('README and Chrome Web Store images', () => {
          <div class="brand"><img src="${icon}" alt=""><span>SayLoud</span></div>
          <div class="hero-copy">
            <p class="eyebrow">Text to speech for Chrome</p>
-           <h1>Read any page<br>aloud.</h1>
-           <p class="lede">Sentence highlighting, 0.5×–3× speed, and playback that keeps going when you switch tabs.</p>
-           <p class="note">Works out of the box with your browser’s voices — no account, no API key.</p>
+           <h1>Read pages and<br>PDFs aloud.</h1>
+           <p class="lede">Sentence and word highlighting, 0.5×–3× speed, and playback that keeps going when you switch tabs.</p>
+           <p class="note">Browser voices out of the box, on-device Kokoro 82M, or your own cloud API key.</p>
          </div>`
       ),
       STORE_SIZE,
       join(STORE_SHOTS, '01-read-any-page.png')
     );
 
+    await compose(
+      context,
+      slide(
+        PDF_SLIDE_CSS,
+        'pdf-slide',
+        `<div class="copy">
+           <div class="brand"><img src="${icon}" alt=""><span>SayLoud</span></div>
+           <p class="eyebrow">Built-in PDF reader</p>
+           <h1>Papers that read cleanly</h1>
+           <p class="lede">Open online or local PDFs and start listening from the first page while the rest loads.</p>
+           <ul>
+             <li>Filters arXiv margin watermarks and heals soft wraps</li>
+             <li>Sentence-clipped highlights that follow zoom</li>
+             <li>Thumbnails, contents, search, and password support</li>
+           </ul>
+         </div>
+         <div class="pdf-visual"><img class="pdf-shot" src="${pdfShot}" alt=""></div>`
+      ),
+      STORE_SIZE,
+      join(STORE_SHOTS, '02-pdf-viewer.png')
+    );
+
     const panels = [
-      {
-        file: '02-controls',
-        html: panelSlide({
-          icon,
-          eyebrow: 'The control bar',
-          title: 'Everything within reach',
-          lede: 'A slim bar on the right edge, not another settings window to keep open.',
-          points: [
-            'Play, pause and skip sentences',
-            'Change speed and volume for the sentence playing now',
-            'A progress ring shows time remaining',
-          ],
-          shot: await dataUrl(join(OUT, 'panel-reading.png')),
-        }),
-      },
       {
         file: '03-models',
         html: panelSlide({
           icon,
           eyebrow: 'On-device voices',
           title: 'Runs on your device',
-          lede: 'Download a speech model once, then read without sending a word anywhere.',
+          lede: 'Download Kokoro 82M once, then listen offline with exact word-by-word highlighting.',
           points: [
+            '41 voices across English, Chinese, and Japanese',
             'Hugging Face, ModelScope, or your own mirror',
-            'WebGPU when available, CPU otherwise',
-            'No account and no API key',
+            'WebGPU acceleration when available, CPU fallback',
           ],
           shot: await dataUrl(join(OUT, 'panel-models.png')),
         }),
@@ -389,13 +479,13 @@ test.describe('README and Chrome Web Store images', () => {
         file: '04-settings',
         html: panelSlide({
           icon,
-          eyebrow: 'Settings',
-          title: 'Make it yours',
-          lede: 'The details are one tab away and every one of them is optional.',
+          eyebrow: 'Cloud & preferences',
+          title: 'Bring your own key',
+          lede: 'Connect your preferred speech service directly from the browser — or stay completely offline.',
           points: [
+            'DashScope, Doubao, OpenAI-compatible, ElevenLabs & Azure',
+            'Local audio cache for instant, zero-cost replays',
             'Interface in English, 中文, or 日本語',
-            'Cache size and one-click clearing',
-            'Captions, auto-scroll, and skip-on-click',
           ],
           shot: await dataUrl(join(OUT, 'panel-settings.png')),
         }),
@@ -414,9 +504,9 @@ test.describe('README and Chrome Web Store images', () => {
         `<img class="backdrop" src="${reading}" alt="">
          <div class="scrim"></div>
          <div class="center">
-           <p class="eyebrow">Captions that follow along</p>
+           <p class="eyebrow">Captions that stay on top</p>
            <h1>Never lose your place.</h1>
-           <p class="lede">A floating caption shows the current sentence while you work in another tab.</p>
+           <p class="lede">A movable Picture-in-Picture window keeps the active sentence visible while you work elsewhere.</p>
            <img class="caption-shot" src="${captionShot}" alt="">
          </div>`
       ),
@@ -432,7 +522,7 @@ test.describe('README and Chrome Web Store images', () => {
         `<img class="promo-icon" src="${icon}" alt="">
          <div>
            <div class="promo-name">SayLoud</div>
-           <div class="promo-tag">Read any page aloud</div>
+           <div class="promo-tag">Read web pages &amp; PDFs aloud</div>
          </div>`
       ),
       PROMO_SIZE,

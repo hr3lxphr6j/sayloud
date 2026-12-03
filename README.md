@@ -5,134 +5,100 @@
 
 **English** · [中文](README.zh.md) · [日本語](README.ja.md)
 
-SayLoud reads web pages aloud in Chrome. It highlights the current sentence,
-and with voices that support word timings, each word lights up as it's spoken.
+SayLoud reads web pages and PDFs aloud in Chrome. Every voice highlights the active sentence, and voices with word timings — browser voices, the built-in on-device Kokoro 82M model, and timestamped cloud services — light up each word as it is spoken.
 
-![Reading a page with SayLoud](assets/reading.png)
+![Reading a web page with SayLoud](assets/reading.png)
 
 ## What it does
 
-- **A slim control bar, not a settings panel.** Click the toolbar icon and a
-  28px bar slides out on the right: play/pause, previous/next sentence, speed,
-  a progress ring showing time remaining, caption window toggle, and quick
-  access to settings.
-- **Sentence-level highlighting for all voices, word-level when available.**
-  Every voice highlights the current sentence. When a voice provides word
-  timings, individual words light up as they're spoken.
-- **Start from any sentence.** Click any sentence on the page and reading begins
-  right there.
-- **Speed 0.5×–3×, volume 0–150%.** Both apply to the sentence playing now.
-- **Keeps reading when you leave the tab.** You can work in another tab while it
-  reads.
-- **Smart auto-scroll.** The page follows along as it reads, but the moment you
-  scroll manually, auto-scroll pauses and shows a button to jump back to the
-  current sentence.
-- **Floating caption window** — displays the current sentence and progress in a
-  movable, always-on-top window.
-- **Works out of the box.** Browser voices require no account, no API key, and
-  no network connection.
+- **A 28px control bar, not a bulky popup.** Click the toolbar icon and a slim capsule slides in on the right edge: remaining-time progress ring, play/pause, previous/next sentence, playback speed, floating caption window, settings shortcut, and close.
+- **Zero-DOM-mutation sentence and word highlighting.** Highlights are painted through the CSS Custom Highlight API (`::highlight()`), leaving complex single-page apps untouched.
+- **Click any sentence to start there.** Playback speed (`0.5×–3×`) and volume (`0–150%`, with gain boost on local and cloud audio) take effect immediately on the sentence playing now.
+- **Built-in PDF reader.** Read online papers (including extension-less URLs like `arxiv.org/pdf/…`) or local PDF files from Page 1 while later pages extract in the background — with `arXiv` watermark filtering, soft line-wrap healing, thumbnails, table of contents, search, and password support.
+- **Uninterrupted across tabs, with smart auto-scroll and floating captions.** Audio keeps playing when you switch tabs. Auto-scroll follows the active sentence until you scroll manually, then pauses and offers a **Back to position** button. A movable Picture-in-Picture **caption window** keeps the current sentence on top of all windows.
+- **Works out of the box.** Chrome's built-in voices need no account, no API key, and no network connection.
 
-## Three ways to be read to
+## Three ways to listen
 
 | | Requirements | Privacy | Word highlighting |
 |---|---|---|---|
-| **Browser voice** | None | Completely local — uses system speech | From browser word events |
-| **On-device model** | One-time download | Completely local — runs in browser | Sentence-level only |
-| **Cloud service** | Your API key | Sent only to your chosen service | From service timestamps |
+| **Browser voice** | None | 100% local — uses OS / browser speech | From browser word events |
+| **On-device model** | One-time `325.5 MB` download | 100% local — runs inside Chrome | Measured from model token durations |
+| **Cloud service** | Your own API key | Sent directly from Chrome to your service | From service timestamps when supported |
 
 ### On this device
 
-Download Kokoro 82M once from the Models tab: 41 voices covering English
-(en-US, en-GB), Chinese (zh-CN), and Japanese (ja). Choose from three sizes
-(92 MB, 163 MB, or 326 MB) and WebGPU or CPU — the tab recommends what works
-best for your machine. Individual voices download on first use. Your text never
-leaves your computer, and no API key is needed.
+Download **Kokoro 82M** (`FP32`, `325.5 MB`, Apache-2.0) once in the **Models** tab to get **41 voices** across English (`en-US`, `en-GB`), Chinese (`zh-CN`), and Japanese (`ja`). Individual voice style files are fetched on demand the first time each voice is used.
 
-<img src="assets/panel-models.png" width="300" alt="The Models tab: download source, model and sizes">
+Text preprocessing runs inside a dedicated WebAssembly worker built in Rust (`crates/phonemize`), combining WeText FST number/date normalization with language-specific G2P (CMU Dict + NRL rules for English, `jieba` + Mandarin tone sandhi & erhua for Chinese, and `lindera` UniDic for Japanese). Phoneme spans are traced against the timestamped ONNX model's per-token `durations` output so words highlight accurately with zero cloud traffic and no API key.
 
-### Cloud services
+Choose **WebGPU** (recommended when available) or **WASM (CPU)**, and download from **Auto**, **Hugging Face**, **ModelScope**, or a **custom mirror** (`http://` or `https://`).
 
-Use your own API key with OpenAI-compatible servers (including local
-Kokoro-FastAPI), ElevenLabs, Azure Speech, DashScope (阿里云百炼) CosyVoice and
-Qwen-TTS, or 火山引擎豆包. Services that return word timings enable word-by-word
-highlighting; others highlight full sentences. Keys are stored in Chrome's local
-storage, and SayLoud only requests site access when you configure a service that
-needs it.
+<img src="assets/panel-models.png" width="320" alt="The Models tab: download source, Kokoro 82M FP32 with word highlighting, and execution device">
 
-<img src="assets/panel-settings.png" width="300" alt="The Settings tab: voice services and their forms">
+### Cloud services (Bring Your Own Key)
+
+Plug in your own credentials to stream or synthesize through:
+
+- **DashScope (阿里云百炼)** — `CosyVoice` (v3 and later report word timings) and `Qwen-TTS` across China (`cn-beijing`) and Singapore (`ap-southeast-1`) regions
+- **火山引擎豆包 TTS** — Volcano Engine Doubao (`seed-tts-1.0` with word timings, or `seed-tts-2.0` sentence-level)
+- **OpenAI-compatible** — any `/v1/audio/speech` server, including a self-hosted **Kokoro-FastAPI** instance (with optional `/dev/captioned_speech` word timings and custom extra headers)
+- **ElevenLabs** — word-level highlighting via the `with-timestamps` endpoint
+- **Azure Speech** — Azure AI Speech over the Speech SDK WebSocket with word boundary timings
+
+Credentials stay in `chrome.storage.local` on your machine. A configurable **local audio cache** (`50 / 100 / 200 / 500 MB`, default `200 MB`) saves synthesized clips on disk so re-reading sentences is instant and costs zero extra tokens.
+
+<img src="assets/panel-settings.png" width="320" alt="The Settings tab: voice services list">
+
+## Reading PDFs
+
+SayLoud includes a dedicated **EmbedPDF (PDFium WebAssembly)** viewer because Chrome's built-in PDF plugin exposes no readable DOM to extensions.
+
+![Reading a PDF in SayLoud](assets/pdf.png)
+
+You can open a PDF in three ways:
+
+1. **Click the toolbar icon on any open PDF tab** — works on `.pdf` URLs as well as extension-less paper URLs such as `https://arxiv.org/pdf/1706.03762` (detected by `document.contentType`).
+2. **Turn on "Open PDFs in SayLoud" in Settings** — installs a dynamic redirect rule so `http(s)` PDF links open straight in SayLoud's viewer.
+3. **Pick a local `.pdf` file** directly inside the viewer (password-protected documents are supported).
+
+Each page is handed to the playback engine as soon as PDFium extracts its text, so Page 1 begins speaking immediately without waiting for a long document to finish loading. Before sentence splitting, SayLoud strips vertical `arXiv` margin stamps and unmapped glyph garbage, joins soft-wrapped lines, protects abbreviations and decimal dots (`Fig. 1`, `et al.`, `3.14`), and clips highlight rectangles cleanly to sentence boundaries. Note that playback follows the PDF content stream's text order, so multi-column pages may occasionally read out of visual column order.
 
 ## Using it
 
-1. Open a web page and click the SayLoud icon in your toolbar. The extension
-   injects nothing until you activate it — it has no automatic access to pages
-   you visit.
-2. The control bar appears on the right edge. Press play, or click any sentence
-   to start reading from there.
-3. Open the side panel to view progress and adjust voice, cache, and model
-   settings.
+1. Open any article or PDF and click the **SayLoud** icon in the toolbar. Until you click, SayLoud injects nothing into the pages you browse.
+2. Press **Play** on the right-edge bar, or click any sentence on the page to start reading from there.
+3. Open the side panel's **Reading** tab to check session progress, adjust volume and speed, or toggle **Auto-scroll**; use **Settings** to pick and search voices (tagged when they support `word timings`), switch interface language (**English**, **中文**, **日本語**, or follow the browser), manage the audio cache, or toggle automatic PDF opening.
 
-<img src="assets/panel-reading.png" width="300" alt="The Reading tab: speed, volume, caption switch and progress">
+<img src="assets/panel-reading.png" width="320" alt="The Reading tab: volume, speed, auto-scroll, and reading session">
 
-The caption window, opened from the bar, keeps the current sentence on top of
-other windows:
+Click **Caption window** on the control bar to pop out an always-on-top Picture-in-Picture window that tracks the active sentence and word while you work in other tabs or apps:
 
-<img src="assets/caption.png" width="420" alt="The caption window showing one sentence and its position">
+<img src="assets/caption.png" width="420" alt="The floating caption window showing the current sentence and position">
 
-## Settings
+## Privacy & permissions
 
-- **Voice** — choose from a searchable list for each service, with indicators
-  showing which voices support word-level timing. You can also enter a voice ID
-  directly.
-- **Speed, volume, caption window** — frequently adjusted during playback, so
-  they live on the Reading tab for quick access.
-- **Interface language** — English, 中文, 日本語, or follow the browser.
-- **Cache** — stores synthesized audio locally so repeated sentences play
-  instantly. Enabled by default with configurable limits (50 / 100 / 200 /
-  500 MB, default 200 MB). Shows current usage and offers one-click clearing.
-- **Models** — configure download source (automatic, Hugging Face, ModelScope,
-  or custom mirror), model size, and execution device (WebGPU or CPU).
+SayLoud has no backend server, no accounts, and no telemetry.
 
-## Privacy
+- **No standing site access on install.** Build hooks strip `<all_urls>` from `host_permissions`; clicking the toolbar icon uses `activeTab` to access only the tab you invoked it on.
+- **On-device modes stay local.** Browser voices and Kokoro 82M never send page text over the network (model downloads fetch only static weights and dictionaries from your chosen host).
+- **Scoped optional permissions.** Runtime host access is requested only in two cases: configuring Volcengine (`openspeech.bytedance.com`, required by its CORS preflight) or enabling automatic PDF redirection (`http://*/*`, `https://*/*`, released again when turned off).
 
-SayLoud has no backend server and collects no data. Browser voices and on-device
-models run entirely locally. When you configure a cloud service, text is sent
-directly from your browser to that service with your API key — nowhere else.
-Site access permissions are requested only when needed for a specific service
-and can be revoked anytime in Chrome's extension settings.
-
-See [PRIVACY.md](PRIVACY.md) for the full policy.
+See [PRIVACY.md](PRIVACY.md) for the full privacy policy.
 
 ## Install
 
-[Install SayLoud from the Chrome Web Store](https://chromewebstore.google.com/detail/sayloud/ipfkdkhaoiecfnffcmognjdmglmoijoh).
-Store installs update automatically.
+Requires **Chrome 116 or later**.
 
-To run a build that hasn't reached the store yet — a pre-release, or your own
-build — install the packaged zip:
+[Install SayLoud from the Chrome Web Store](https://chromewebstore.google.com/detail/sayloud/ipfkdkhaoiecfnffcmognjdmglmoijoh) for automatic updates.
 
-1. Open `chrome://extensions` and turn on **Developer mode**.
-2. Download `sayloud-<version>-chrome.zip` from the
-   [releases](https://github.com/hr3lxphr6j/sayloud/releases) page — it's under
-   **Assets** — and drag it onto that page. Chrome unpacks it and installs it as
-   an unpacked extension.
+To install a pre-release or custom build from a packaged zip instead:
 
-If dragging the zip doesn't work, unzip it into a folder of its own and click
-**Load unpacked**, selecting that folder — the one with `manifest.json` in it. That
-folder has to stay where it is: Chrome loads the extension from it.
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Download `sayloud-<version>-chrome.zip` from **Assets** on the [Releases](https://github.com/hr3lxphr6j/sayloud/releases) page and drag it onto `chrome://extensions` (or unzip it into a permanent folder and click **Load unpacked**).
 
-To update a Developer mode install, download the newer zip and drop it again. This
-channel has no automatic updates, and because it is a Developer mode install
-Chrome keeps showing its Developer mode notice.
-
-To build from source instead — Node.js 22+, pnpm 9+, a Rust toolchain and
-`wasm-pack`, which compiles a small Rust module to WebAssembly — see
-[CONTRIBUTING.md](CONTRIBUTING.md).
-
-Works with current Chrome. The caption window requires Chrome 116+; on older
-versions all other features work normally and the caption toggle explains the
-requirement.
+To build from source (Node.js 22+, pnpm 9+, Rust with `wasm32-unknown-unknown`, and `wasm-pack`), see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT. Development notes — architecture, tests, the data generators — are in
-[CONTRIBUTING.md](CONTRIBUTING.md).
+MIT. Architecture, testing, and dictionary/phoneme pipeline documentation live in [CONTRIBUTING.md](CONTRIBUTING.md) and [`crates/phonemize/README.md`](crates/phonemize/README.md).

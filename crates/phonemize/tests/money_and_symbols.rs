@@ -1,10 +1,12 @@
 //! Money with cents, and the symbols upstream does not read.
 //!
-//! Upstream reads `$20.50` as "twenty point five dollars": every fractional part
-//! is a decimal. `MoneyCents` runs beside it and matches only the shape money is
-//! actually written in — a known minor unit and exactly two fractional digits,
-//! not `00` — so `$1.5`, `$1.2320`, `$1.2 million` and `¥1200.50` keep the
-//! upstream reading.
+//! Upstream 03dd854 (#406) reads a one- or two-digit fraction as minor units,
+//! but it says "twenty dollars fifty cents" and keeps a zero-dollar amount
+//! ("$0.05" -> "zero dollars five cents"). `MoneyCents` runs beside it and
+//! matches only the shape we phrase ourselves — a known minor unit and exactly
+//! two fractional digits, not `00` — so it keeps the "and" and suppresses the
+//! zero. Upstream still owns the one-digit fraction (`$1.5` -> "one dollar
+//! fifty cents" since the bump), `$1.2320`, `$1.2 million` and `¥1200.50`.
 //!
 //! The symbol half is smaller: `÷ ≈ ± ≠ ≤ ≥ ∞ √ ∑ ∏ ∫` were dropped by
 //! `keep_punctuation`. They are single characters with one phrase each, so they
@@ -71,8 +73,8 @@ fn zero_dollars_are_not_said() {
 
 #[test]
 fn the_shapes_upstream_owns_are_untouched() {
-    // One fractional digit: a decimal, not cents.
-    assert_reads("$1.5", &["pˈɔɪnt"]);
+    // One fractional digit: minor units since 03dd854, without our "and".
+    assert_reads("$1.5", &["wˈʌn", "dˈɑlɚ", "fˈɪftiː", "sˈɛnts"]);
     // Four digits, and a quantity.
     assert_reads("$1.2320", &["pˈɔɪnt", "tˈuː"]);
     assert_reads("$1.2 million", &["mˈɪljən"]);

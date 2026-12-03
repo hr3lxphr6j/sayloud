@@ -44,8 +44,10 @@ jobs:
         run: docker build --platform linux/amd64 -t fstbuild tools/fst-build
 
       - name: Build all grammars
+        # 4 GiB, not 2: the English money graph upstream added in #406 OOMs a
+        # 2 GiB container under QEMU before `en` finishes (see the Dockerfile).
         run: |
-          docker run --rm --platform linux/amd64 --memory=2g \
+          docker run --rm --platform linux/amd64 --memory=4g \
             -v "$PWD/tools/fst-build:/work" -w /work fstbuild \
             python /work/build.py --langs en,zh,ja --out /work/out-ci
 

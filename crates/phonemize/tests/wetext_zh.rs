@@ -4,14 +4,16 @@
 //! the words rather than on the phonemes those words become, and what the
 //! registry promises about them.
 //!
-//! **Every reading below was checked against the Python reference** —
-//! `pip install wetext==0.1.8`, the distribution these FSTs are extracted from —
-//! on a probe set of 48 Chinese inputs. Our copy agrees on 47. The one exception
-//! is `1.2.3%`, a malformed number that the reference's chained-regex front end
-//! and this FST composition fragment differently; both answers are arbitrary and
-//! ours happens to be the one the hand-written reader gave, so it is pinned as a
-//! known difference rather than treated as a defect. That probe is not committed,
-//! so what is *pinned* is the tables below.
+//! **The original readings below were checked against the Python reference** —
+//! `pip install wetext==0.1.8`, the distribution these FSTs started from — on a
+//! probe set of 48 Chinese inputs. Our copy agrees on 47. The one exception is
+//! `1.2.3%`, a malformed number that the reference's chained-regex front end and
+//! this FST composition fragment differently; both answers are arbitrary and ours
+//! happens to be the one the hand-written reader gave, so it is pinned as a known
+//! difference rather than treated as a defect. That probe is not committed, so
+//! what is *pinned* is the tables below. The 03dd854 bump (2026-12-04) changed
+//! one class: `110`/`120` now read digit by digit only next to a phone word
+//! (#402), which `reads_emergency_numbers_only_in_context` pins.
 //!
 //! The full-width cases are the reason the vendored copy needed a change **inside**
 //! it rather than only around it: `should_normalize` gated on
@@ -81,6 +83,23 @@ fn reads_the_entity_classes_the_hand_written_reader_could_not() {
         // rows that prove the engine is not simply different everywhere.
         ("50%", "百分之五十"),
         ("15.6%", "百分之十五点六"),
+    ]);
+}
+
+/// `110`/`120` are quantities until a phone word says otherwise.
+///
+/// Upstream 03dd854 (#402) split the old unconditional `phone.tsv` reading into
+/// two weighted shapes: a context word (`拨打`, `急救`, ...) turns the number
+/// into digits, and without one it is an ordinary cardinal. Pinned here because
+/// it is the one 03dd854 change that re-reads a sentence this pipeline already
+/// had an answer for.
+#[test]
+fn reads_emergency_numbers_only_in_context() {
+    assert_reads(&[
+        ("拨打110", "拨打幺幺零"),
+        ("120急救", "幺二零急救"),
+        ("总分是120", "总分是一百二十"),
+        ("打120分", "打一百二十分"),
     ]);
 }
 
@@ -321,12 +340,11 @@ fn every_fst_chinese_declares_has_to_arrive() {
 
 /// **The `1,NNN` fix is English-only, and this is what says so.**
 ///
-/// The fix now lives in the English cardinal grammar
-/// (`tools/fst-build/rules/en_cardinal.py`), which Chinese and Japanese never
-/// load — so the shared numeral step cannot revise a Chinese sentence, and this
-/// stays as the check that it does not. It used to be a post-process on that
-/// shared path, one English word away from rewriting any input containing the
-/// letters.
+/// The fix now lives in the English cardinal grammar upstream builds (03dd854,
+/// #406), which Chinese and Japanese never load — so the shared numeral step
+/// cannot revise a Chinese sentence, and this stays as the check that it does
+/// not. It used to be a post-process on that shared path, one English word away
+/// from rewriting any input containing the letters.
 #[test]
 fn the_english_thousand_fix_does_not_reach_chinese() {
     let Some(tn) = chinese_tn() else {

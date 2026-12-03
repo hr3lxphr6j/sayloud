@@ -38,7 +38,7 @@ from pynini.lib import pynutil
 
 from tn.processor import Processor
 
-from .en_cardinal import FixedCardinal
+from tn.english.rules.cardinal import Cardinal
 
 
 class Version(Processor):
@@ -46,9 +46,8 @@ class Version(Processor):
 
     def __init__(self):
         super().__init__("version", ordertype="en_tn")
-        # Upstream's `Cardinal` has the 1,000-1,999 bug; this rule is ours, so it
-        # reads with the fixed class the rest of `build.py` rebinds.
-        self.cardinal = FixedCardinal()
+        # Upstream's `Cardinal` carries the 1,000-1,999 fix since 03dd854.
+        self.cardinal = Cardinal()
         self.build_tagger()
         self.build_verbalizer()
 

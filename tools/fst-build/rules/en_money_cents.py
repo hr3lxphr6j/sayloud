@@ -5,23 +5,19 @@
 #
 # Money with cents, as a rule that runs beside upstream's `Money`.
 #
-# Upstream reads `$20.50` as "twenty point five dollars": its verbalizer treats
-# every fractional part as a decimal, which is right for `$1.2320` and wrong for
-# the one shape money is actually written in. Changing that verbalizer in place
-# would change every amount, including `$1.2 million` and `$1.2320`; this rule
-# instead matches only the unambiguous shape — a currency with a known minor
-# unit, an integer part, a dot, and exactly two fractional digits that are not
-# `00` — and emits the whole phrase its own way.
+# Upstream 03dd854 (2026-12-03) learned the same shape — a one- or two-digit
+# fraction against a known minor unit — but it says "twenty dollars fifty cents"
+# and keeps a zero-dollar amount ("$0.05" -> "zero dollars five cents"). This
+# rule still owns the phrase we want: "twenty dollars and fifty cents", with no
+# "zero dollars" when the integer part is 0.
 #
-# It is safe to run beside `Money` because the shapes do not overlap:
-#
-#   $20.50     here (two digits)          $1.5      upstream (one digit)
-#   $1.2320    upstream (four digits)     $1.2 million  upstream (quantity)
-#   $1.00      upstream (zero fraction)   ¥1200.50  upstream (no minor unit)
-#
-# Both rules tag the same input; ours carries weight 0.5 against upstream's 1.0,
-# so the more specific reading wins where both match, and the upstream rule is
-# the fallback everywhere else.
+# It matches the narrower shape — a currency with a known minor unit, an integer
+# part, a dot, and exactly two fractional digits that are not `00` — and emits
+# the whole phrase its own way. It runs beside `Money` because ours carries
+# weight 0.5 against upstream's 1.0; upstream is the fallback everywhere else and
+# owns the one-digit fraction (`$1.5` -> "one dollar fifty cents" since
+# 03dd854), the four-digit one (`$1.2320`), the quantity (`$1.2 million`) and
+# currencies with no minor unit (`¥1200.50`).
 #
 # The currency words are read from upstream's own tables at build time — the
 # first row for a symbol in `currency_major.tsv` (so `$` is "dollar", not "us
@@ -36,7 +32,7 @@ from tn.english.rules.measure import SINGULAR_TO_PLURAL
 from tn.processor import Processor
 from tn.utils import get_abs_path, load_labels
 
-from .en_cardinal import FixedCardinal
+from tn.english.rules.cardinal import Cardinal
 
 
 def _word(graph, text):
@@ -89,10 +85,8 @@ class MoneyCents(Processor):
 
     def __init__(self):
         super().__init__("money_cents", ordertype="en_tn")
-        # The fixed class, not upstream's: this rule is ours, so it does not
-        # inherit the 1,000-1,999 bug that `build.py` rebinds `Cardinal` to fix
-        # for the rules upstream builds.
-        self.cardinal = FixedCardinal()
+        # Upstream's `Cardinal` carries the 1,000-1,999 fix since 03dd854.
+        self.cardinal = Cardinal()
         self.build_tagger()
         self.build_verbalizer()
 

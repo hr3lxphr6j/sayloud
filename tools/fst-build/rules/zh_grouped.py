@@ -13,6 +13,13 @@
 # read out by `Char`, giving `一,两百三十四`. The reading the text asks for is
 # one number: 一千二百三十四.
 #
+# Upstream 03dd854 (#404) added a grouped form to `Cardinal.number` at weight
+# 120, but in this pipeline it still loses to `Math` + `Char` (measured: with
+# this rule removed, `1,234` reads `一，两百三十四` again), and it covers only
+# groups of exactly three digits and no currency symbol. This rule stays: it is
+# the thing that wins, it also takes the four-digit group Chinese actually uses
+# for 万 (1,0000), and it carries the currency word.
+#
 # The shape is the separator convention, not a quantity:
 #
 #   1-3 leading digits, then one or more groups of exactly 3 digits   (1,234)

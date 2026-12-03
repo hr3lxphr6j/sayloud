@@ -26,7 +26,7 @@ from pynini.lib import pynutil
 
 from tn.processor import Processor
 
-from .en_cardinal import FixedCardinal
+from tn.english.rules.cardinal import Cardinal
 
 
 class Section(Processor):
@@ -34,7 +34,7 @@ class Section(Processor):
 
     def __init__(self):
         super().__init__("section", ordertype="en_tn")
-        self.cardinal = FixedCardinal()
+        self.cardinal = Cardinal()
         self.build_tagger()
         self.build_verbalizer()
 

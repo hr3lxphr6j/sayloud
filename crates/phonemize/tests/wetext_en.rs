@@ -43,9 +43,9 @@ fn engine() -> Option<Normalizer> {
 
 /// One reading, as the words the verbalizer produced.
 ///
-/// No post-processing: the 1,000-1,999 reading is the grammar's, fixed in
-/// `tools/fst-build/rules/en_cardinal.py` and rebuilt into the shipped assets.
-/// Anything repaired here would hide a grammar that regressed.
+/// No post-processing: the 1,000-1,999 reading is the grammar's, fixed upstream
+/// in 03dd854 (#406) and rebuilt into the shipped assets. Anything repaired
+/// here would hide a grammar that regressed.
 fn read(text: &str) -> Option<String> {
     let normalized = engine()?
         .normalize(text)
@@ -532,11 +532,11 @@ fn the_grammars_and_the_preprocessor_all_have_to_arrive() {
 
 /// 1,000-1,999 keep their leading "one", and the grammar is what provides it.
 ///
-/// Upstream's `Cardinal.build_tagger` rewrites "one thousand" to "thousand" at
-/// a negative weight, so the shortened reading used to win for this whole range.
-/// The fix is in the grammar we build (`tools/fst-build/rules/en_cardinal.py`,
-/// rebound in `build.py`), not in this crate — `read()` is the engine's own
-/// answer, so the rows below fail if a rebuild loses the fix.
+/// Upstream's `Cardinal.build_tagger` used to rewrite "one thousand" to
+/// "thousand" at a negative weight, so the shortened reading won for this whole
+/// range. 03dd854 (#406) flipped that weight in the grammar itself. The fix is
+/// upstream's and ships in the FSTs we build, not in this crate — `read()` is
+/// the engine's own answer, so the rows below fail if a rebuild loses it.
 #[test]
 fn one_thousand_reads_its_one() {
     for (input, expected) in [

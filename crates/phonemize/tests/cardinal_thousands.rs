@@ -1,12 +1,12 @@
 //! The 1,000-1,999 range reads its leading "one".
 //!
-//! Upstream's `Cardinal.build_tagger` builds a replacement graph that rewrites
-//! "one thousand" to "thousand" at weight -0.0001, so the shortened reading wins
-//! for `1,234` and for everything that goes through the shared `Cardinal` —
-//! `Decimal` (`1,234.5`), `Money` (`$1,234`) and the cents rule beside it
-//! (`$1,234.50`). `tools/fst-build/rules/en_cardinal.py` carries the same method
-//! with that one sign flipped, and `build.py` rebinds the class before any
-//! normalizer is built, so all five consumers get the fixed graph.
+//! Upstream's `Cardinal.build_tagger` used to build a replacement graph that
+//! rewrote "one thousand" to "thousand" at weight -0.0001, so the shortened
+//! reading won for `1,234` and for everything that goes through the shared
+//! `Cardinal` — `Decimal` (`1,234.5`), `Money` (`$1,234`) and the cents rule
+//! beside it (`$1,234.50`). Since 03dd854 (#406) the weight in that graph is
+//! +0.0001, so the shipped grammar reads the leading "one" for every consumer
+//! without a local copy of the method.
 //!
 //! Asserted on the words rather than the phonemes: `θˈaʊzənd` would pass on a
 //! reading that lost "one" in a place this test cannot see, and the words are

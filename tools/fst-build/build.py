@@ -24,7 +24,6 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 import sys
 import time
 from pathlib import Path
@@ -48,39 +47,10 @@ import build_extras  # noqa: E402
 from build_min import write_graph  # noqa: E402
 from rules import EN_RULES, JA_RULES, ZH_RULES, LocalRulesMixin, localize_calls  # noqa: E402
 
-# Upstream's 1,000-1,999 bug, fixed at the one place it is read from.
-#
-# `tn.english.normalizer.build_tagger_and_verbalizer` does `cardinal = Cardinal()`
-# and hands that single instance to `Decimal`, `Money`, `Measure`, `Date` and
-# `Serial`, so replacing the *class* in the module it is imported from fixes
-# every consumer at once. Replacing the `Cardinal` `RuleSpec` in our mixin could
-# not: `Decimal`/`Money` hold their own reference, built before any union runs.
-#
-# This must run before the first normalizer is constructed (`build_en` below),
-# hence module scope. See `rules/en_cardinal.py` for why the fix is a copy of
-# `build_tagger` and not a post-hoc repair.
-import tn.english.normalizer as en_normalizer  # noqa: E402
-from rules.en_cardinal import FixedCardinal  # noqa: E402
-from tn.english.rules.cardinal import Cardinal  # noqa: E402
-
-# Before the assignment, or it could not tell "was there" from "we just made it".
-assert hasattr(
-    en_normalizer, "Cardinal"
-), "tn.english.normalizer no longer imports Cardinal; the rebinding below would be dead"
-en_normalizer.Cardinal = FixedCardinal
-assert en_normalizer.Cardinal is FixedCardinal, (
-    "the Cardinal rebinding did not take: tn.english.normalizer.Cardinal is "
-    f"{en_normalizer.Cardinal!r}"
-)
-
-# The two things the copy of `build_tagger` depends on, read off the parent
-# rather than off our copy (a copy can always agree with itself): the graph the
-# inherited `build_verbalizer` reads, and the branch whose weight is the fix.
-_upstream_build_tagger = inspect.getsource(Cardinal.build_tagger)
-assert "final_graph" in _upstream_build_tagger and "one thousand" in _upstream_build_tagger, (
-    "upstream's Cardinal.build_tagger no longer builds the graph this fix edits; "
-    "re-read rules/en_cardinal.py before removing these asserts"
-)
+# The 1,000-1,999 fix that used to live here is upstream's since 03dd854
+# (#406): `Cardinal.build_tagger` now gives its `one thousand` branch +0.0001,
+# so `1,234` reads "one thousand two hundred and thirty four" without a copy of
+# the method or a rebinding in `tn.english.normalizer`.
 
 
 class En(LocalRulesMixin, EnNormalizer):

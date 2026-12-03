@@ -132,7 +132,7 @@ build_docker() {
   rm -rf "$BUILD_DIR"
   mkdir -p "$BUILD_DIR"
   say "🐳 Building the grammars in linux/amd64..."
-  docker run --rm --platform linux/amd64 --memory=2g \
+  docker run --rm --platform linux/amd64 --memory=4g \
     -v "$ROOT/$FST_DIR:/work" -v "$ROOT/$BUILD_DIR:/out" -w /work \
     "$image" python /work/build.py --langs en,zh,ja --out /out \
     || { warn "the container build failed; trying the next builder"; return 1; }

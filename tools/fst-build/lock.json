@@ -1,8 +1,8 @@
 {
-  "_comment": "Pins that reproduce public/dictionaries/wetext-*-tn-*.bin.zst byte for byte. Determined 2026-11-15 for the grammar-ownership PoC; see docs/superpowers/REPORT.md for the evidence behind each field and docs/superpowers/env.md / Dockerfile for the two working environments. The assets under public/dictionaries/ are generated from these pins and are NOT committed, so they must be rebuilt from this file — never hand-edited, and never treated as the source of truth.",
+  "_comment": "Pins that reproduce public/dictionaries/wetext-*-tn-*.bin.zst byte for byte. Determined 2026-11-15 for the grammar-ownership PoC and re-baselined 2026-12-04 on the 03dd854 upstream bump; see docs/superpowers/REPORT.md for the evidence behind each field and docs/superpowers/env.md / Dockerfile for the two working environments. The assets under public/dictionaries/ are generated from these pins and are NOT committed, so they must be rebuilt from this file — never hand-edited, and never treated as the source of truth.",
   "upstream": {
     "submodule": "tools/fst-build/upstream/WeTextProcessing",
-    "commit": "039007e6b819bd40c4c4a0644f3939da1da47e44",
+    "commit": "03dd854a26ee30a725fcfef6d3affbb69fdb8861",
     "note": "The git submodule is the source of truth for the grammar code; the Docker image copies this checkout instead of cloning. The commit is the same one recorded under wetextprocessing below (kept there for its provenance note)."
   },
   "hashes": {
@@ -38,25 +38,25 @@
       "traditional_to_simple.fst": "ac56ef27fe426933157003f66c3fb1a3554e4710f4b2004160638df7ea0a93f6"
     },
     "assets": {
-      "en/tn/tagger.fst": "7cbee7ca5f8b3028925dddc1c17a28c271a03227566fd016963db292b8fe6f1d",
-      "en/tn/verbalizer.fst": "56626f7564a34a4d4e7315d43d2001855568a1dc4f99c9c184aae57e1451ce69",
-      "zh/tn/tagger.fst": "309cb9f076c6177912c301c18dc526bc212a27fe9ed934279d0305ec4ad47b20",
-      "zh/tn/verbalizer.fst": "ad3431124c4c6c77d0969ec8823f1ff9f8983aa05e2006601db8a08125637fdc",
+      "en/tn/tagger.fst": "9c9963118d5ba12e4ac4a34074ef2cd660c7f31f7607e1b1544922e63cc05d75",
+      "en/tn/verbalizer.fst": "6461ac18e63f86402b9a7ac08eaa985e646393443d346f5033abd858914b0c6e",
+      "zh/tn/tagger.fst": "4a17d5a284c654a9c765dbe40c40a1e21f8aaaf6ff695fad1c7054d56a49dcdb",
+      "zh/tn/verbalizer.fst": "a08ec9fb1b49075bf49f229f1718ee6879c85af0e671428afc4d5b87709557eb",
       "ja/tn/tagger.fst": "391451060553eae4f02d8ccd1ca596d385561312d433601fef4844a5c0672bfa",
       "ja/tn/verbalizer.fst": "511cf66117a2dae1ebd308050c54898c4c89944e0e430f76a3988a9513500025",
       "full_to_half.fst": "3ac164703b7e83133a8864c8d5dd3cd44ea398c74f49480258e6d986c73b21ad",
-      "traditional_to_simple.fst": "01ff345b2416ac19b20bbc46236ed6a6923cf2a430a96411ae3b4f60ea9bf01d"
+      "traditional_to_simple.fst": "3010cc5ea2322dbc9233ea3c7444d3f57a9866e9978678df6687c4e27cb32331"
     },
-    "_outputs_note": "`assets` is the amd64 build of the grammar we own (Roman key-word rule; money with cents and the symbols upstream does not read; `Cardinal.build_tagger` with the 1,000-1,999 weight sign flipped, so `1,234` reads \"one thousand two hundred and thirty four\"; English versions, the `24/7` idiom and `§` against its section number; digit-by-digit Japanese telephone and postal codes; Chinese thousands separators; and the fixes found in review: zero components in versions, postal only with `〒`, vulgar fractions in the gate, currency beside a grouped number through upstream's `money` token, and Roman key words cut back to proper names). A five-component bare dot chain is still split by the three-component version rule; covering it means looping the cardinal word graph, which the build cannot afford for a shape this rare. CI asserts `assets` with `verify.py --mode assets`; a native arm64 build is behaviourally equal but renumbers the English states.",
+    "_outputs_note": "`assets` is the amd64 build of the grammar we own (Roman key-word rule; money with cents and the symbols upstream does not read; `Cardinal.build_tagger` reading `1,234` as \"one thousand two hundred and thirty four\" (upstream's own fix since 03dd854); English versions, the `24/7` idiom and `§` against its section number; digit-by-digit Japanese telephone and postal codes; Chinese thousands separators; and the fixes found in review: zero components in versions, postal only with `〒`, vulgar fractions in the gate, currency beside a grouped number through upstream's `money` token, and Roman key words cut back to proper names). A five-component bare dot chain is still split by the three-component version rule; covering it means looping the cardinal word graph, which the build cannot afford for a shape this rare. CI asserts `assets` with `verify.py --mode assets`; a native arm64 build is behaviourally equal but renumbers the English states.",
     "assets_zstd": {
-      "en/tn/tagger.fst": "800814e395b115226d940f4aed0954d36d32a5ab3213701a4c394aae8409ef33",
-      "en/tn/verbalizer.fst": "eb046895a8b43130b70a6139f37df172587d5ca449891b68ae7b450fe41fb3d3",
-      "zh/tn/tagger.fst": "2b1d9997c6ef43e834e203dbc4b5b2ba54aeda7e6efb7cf0fa5d851530a17875",
-      "zh/tn/verbalizer.fst": "226d3e59e40aa3863ffdb337aadbccbdbe2bbb75b842615e218b980037f62920",
+      "en/tn/tagger.fst": "22f40e81d5668f637f8abb8be4c703ae0f01351c528d7da66b2ee8bbd8c6d501",
+      "en/tn/verbalizer.fst": "2dea7e79b8341c4094e42ba797f760d5447ec32d4cdd8a8171b11d2f41061f33",
+      "zh/tn/tagger.fst": "77ba219ca7500b78f4a6ff4bb4db5969f894b647ba1724593f07ae1ccb73db34",
+      "zh/tn/verbalizer.fst": "26064840de2fed59b8f263d464741b7b497c5fe558a0100f31c86fdc83380445",
       "ja/tn/tagger.fst": "56df87605c4d02036ad3d84a014e3c6dbe5744df35e5ab19480a0b7db5788bf5",
       "ja/tn/verbalizer.fst": "6aca0b5101d9b2e268cfaeb823e46d2c4fc0b6511ae904bac376746252efa114",
       "full_to_half.fst": "4bb4120687da8fd883353583842529d43e06c7e06a40319027b4fec60ea26539",
-      "traditional_to_simple.fst": "ac56ef27fe426933157003f66c3fb1a3554e4710f4b2004160638df7ea0a93f6"
+      "traditional_to_simple.fst": "b9eccefc2ed960ea1bfdabba6bbb8c5821a5d048075f17115761cd59d5e6ab3b"
     }
   },
   "wetext": {
@@ -73,10 +73,10 @@
   },
   "wetextprocessing": {
     "repository": "https://github.com/wenet-e2e/WeTextProcessing",
-    "commit": "039007e6b819bd40c4c4a0644f3939da1da47e44",
-    "commit_date": "2026-07-29T09:15:31+08:00",
-    "commit_subject": "docs: simplify README usage notes",
-    "how_picked": "The wetext 0.1.8 release workflow did NOT pin this: it ran `git clone --depth 1 https://github.com/wenet-e2e/WeTextProcessing.git`, so the pin is whatever master was on release day. There are no commits on that default branch between 039007e (2026-07-29) and 2026-10-31, so 039007e is the tree the release cloned. Confirmed empirically rather than assumed: building against 039007e on linux/amd64 reproduces all six shipped FSTs byte for byte. No other commit needed to be tried.",
+    "commit": "03dd854a26ee30a725fcfef6d3affbb69fdb8861",
+    "commit_date": "2026-12-03T13:24:00+08:00",
+    "commit_subject": "Merge pull request #407 from wenet-e2e/fix/english-money-cents-406",
+    "how_picked": "Deliberate bump from 039007e (the 0.1.8 tree) on 2026-12-03, to take what the four months since then carry: #402 (110/120 read as phone numbers only next to 拨打/报警/电话), #404 (digit-grouped numbers outside Measure), #406 (English money minor units, and 1,000-1,999 defaulting to \"one thousand\"), #393 (English TN no longer has inputs with no path, and punctuation spacing is unified), and #383 (the Chinese postprocessor is composed per character, which shrinks the graph). Built in the pinned linux/amd64 image: ja/tn/*.fst stayed byte-identical, en/zh and traditional_to_simple changed. The 0.1.8 provenance in `wetext` above is untouched — it records where the shipped wheel's bytes came from, not this pin.",
     "later_pins_in_that_repo": "wetext's own release workflow (from 2026-11-05, i.e. 0.1.9 and later) pins c3b4d88d11c5efef817881f7e515cbdd3a19d99b. That is not this version and must not be used to rebuild 0.1.8."
   },
   "pynini": {

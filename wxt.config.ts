@@ -105,7 +105,7 @@ export default defineConfig({
   },
   manifest: ({ mode }) => ({
     name: 'SayLoud',
-    version: '0.7.0',
+    version: '0.7.1',
     description:
       'Read web pages aloud with sentence highlighting, browser voices, on-device models, or your own cloud TTS service.',
     homepage_url: 'https://github.com/hr3lxphr6j/sayloud',

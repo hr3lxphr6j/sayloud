@@ -19,7 +19,7 @@ jobs:
     # The same runner as CI, for two reasons: rust-cache keys on the runner's OS
     # and architecture, so anything else compiles from scratch, and the artifact
     # that ships should be built by the toolchain that tested it.
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       # Node, pnpm, the dictionaries, Rust, wasm-pack and the build cache — the

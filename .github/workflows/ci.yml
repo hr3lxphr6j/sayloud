@@ -2,7 +2,10 @@ name: CI
 on: [push, pull_request, workflow_dispatch]
 jobs:
   test:
-    runs-on: macos-latest
+    # Linux: the e2e suite drives a test TTS engine (`tests/e2e/mock-tts`), so it
+    # needs no system voices, and macOS runners cost 10x and were queue-starved.
+    # Release runs here too, for the shared rust-cache.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       # Node, pnpm, the dictionaries, Rust, wasm-pack and the build cache. Shared

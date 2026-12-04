@@ -8,7 +8,7 @@
 # also what the cache is keyed on: `shared-key` replaces the job-based part of the
 # key, so the release job reads what the test job wrote. That key carries the
 # runner's OS and architecture too, which is why both workflows run on
-# `macos-latest`: a Linux release job would never share it.
+# `ubuntu-latest`: a release job on another OS would never share it.
 name: Set up the build
 description: Node, pnpm, the dictionaries, Rust, wasm-pack and the Rust build cache
 
@@ -34,20 +34,25 @@ runs:
       shell: bash
       run: echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
 
-    # This is also what builds the dictionaries: the Japanese one is unpacked from
-    # a download and the Chinese one rebuilt, by `postinstall`, because they are
-    # not in the repository.
+    # `postinstall` builds the dictionaries — the Japanese one is unpacked from a
+    # download, the Chinese one rebuilt, and the grammars compressed with zstd —
+    # so the tools those scripts expect have to be here first. Docker (used by
+    # `build:fst` below) is already on the image.
+    - name: Install the tools the dictionary scripts expect
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zstd unzip
+
     - name: Install dependencies and dictionaries
       shell: bash
       run: pnpm install --frozen-lockfile
 
     # The tests assert readings our grammar produces. `pnpm install` may have
     # built the grammars already (the postinstall tolerates a failure), so make
-    # the source build explicit and let it fail the job. macOS runners have no
-    # Docker, and `build:fst` falls through to a native pynini environment
-    # (micromamba, one-time per run); those bytes differ from the amd64 baseline
-    # in state numbering only, which is why the byte gate lives in
-    # `fst-build.yml` and the tests assert behaviour.
+    # the source build explicit and let it fail the job. This runner is Linux, so
+    # `build:fst` takes the pinned linux/amd64 container — the same build that
+    # `fst-build.yml` asserts byte for byte. The native fallback is for machines
+    # without Docker; its bytes renumber the English states, which is why the
+    # byte gate is a separate workflow.
     - name: Build the text-normalization grammars
       shell: bash
       run: pnpm build:fst
@@ -93,5 +98,5 @@ runs:
         # the wasm step took with the target directory already warm; caching the
         # directory is what makes it a cost paid once. The version it is named for
         # comes from Cargo.lock, which the key above hashes.
-        cache-directories: ~/Library/Caches/.wasm-pack
+        cache-directories: ~/.cache/.wasm-pack
         save-if: ${{ github.ref == 'refs/heads/main' }}

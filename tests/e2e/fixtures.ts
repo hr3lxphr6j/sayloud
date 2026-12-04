@@ -11,6 +11,15 @@ import {
 /** Built by the `build-e2e` project from `wxt.config.ts`'s e2e mode. */
 export const EXTENSION_PATH = path.resolve(process.cwd(), '.output-e2e/chrome-mv3');
 
+/**
+ * A test-only `chrome.ttsEngine` that speaks at a fixed pace and makes no sound.
+ *
+ * Loaded beside the extension, and the one voice the e2e build offers (see
+ * `entrypoints/background.ts`): the host's own voices are different on every
+ * machine, and Chromium's Linux TTS bridge never reports word boundaries.
+ */
+export const TTS_ENGINE_PATH = path.resolve(process.cwd(), 'tests/e2e/mock-tts');
+
 /** Must match `tests/e2e/server.mjs` and the manifest's host permission. */
 export const BASE_URL = `http://127.0.0.1:${process.env.SAYLOUD_E2E_PORT ?? 8787}`;
 
@@ -43,8 +52,8 @@ export const test = base.extend<Fixtures>({
       // in does not depend on the machine it runs on.
       locale: 'en-US',
       args: [
-        `--disable-extensions-except=${extensionPath}`,
-        `--load-extension=${extensionPath}`,
+        `--disable-extensions-except=${extensionPath},${TTS_ENGINE_PATH}`,
+        `--load-extension=${extensionPath},${TTS_ENGINE_PATH}`,
         '--mute-audio',
       ],
     });
@@ -53,7 +62,13 @@ export const test = base.extend<Fixtures>({
   },
 
   serviceWorker: async ({ context }, use) => {
-    const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
+    // Two extensions are loaded, and the engine has a service worker of its
+    // own, so the first worker to appear is not necessarily the extension's.
+    // `background.js` is the name wxt gives the app's worker in both builds.
+    const isAppWorker = (worker: Worker) => worker.url().endsWith('/background.js');
+    const worker =
+      context.serviceWorkers().find(isAppWorker) ??
+      (await context.waitForEvent('serviceworker', { predicate: isAppWorker }));
     await use(worker);
   },
 

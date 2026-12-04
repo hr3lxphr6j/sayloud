@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "SayLoud e2e TTS",
+  "version": "1.0",
+  "description": "Deterministic chrome.ttsEngine for SayLoud's end-to-end tests. Not shipped.",
+  "permissions": ["ttsEngine"],
+  "tts_engine": {
+    "voices": [
+      {
+        "voice_name": "SayLoud E2E",
+        "lang": "en-US",
+        "remote": false,
+        "event_types": ["start", "word", "end", "error"]
+      }
+    ]
+  },
+  "background": { "service_worker": "engine.js" }
+}

@@ -27,12 +27,28 @@ declare global {
 }
 
 export default defineBackground(() => {
-  // Silence chrome.tts in E2E tests — the real system voice is noisy and
-  // distracting. Wrap speak() to force volume to 0; everything else passes through.
+  // The browser voice the e2e suite drives. `tests/e2e/mock-tts` registers it
+  // and emits start/word/end on a timer, so the suite sees the same events on
+  // every machine — the host's own voices differ per OS, and Chromium's Linux
+  // TTS bridge never reports word boundaries at all. If the engine is not
+  // loaded (a manual `.output-e2e` run), every voice is offered.
+  //
+  // The name is duplicated in `tests/e2e/mock-tts/manifest.json`; production
+  // code must not import from the tests.
+  const E2E_TTS_VOICE = 'SayLoud E2E';
+
+  // Keep e2e speech silent even if the mock engine is missing and a real voice
+  // answers: the previews run on a developer's machine. Volume 0 is the only
+  // switch chrome.tts has for this.
   const tts =
     import.meta.env.MODE === 'e2e'
       ? {
           ...browser.tts,
+          getVoices: async () => {
+            const voices = await browser.tts.getVoices();
+            const engine = voices.filter((voice) => voice.voiceName === E2E_TTS_VOICE);
+            return engine.length > 0 ? engine : voices;
+          },
           speak: (utterance: string, options?: Parameters<typeof browser.tts.speak>[1]) => {
             browser.tts.speak(utterance, { ...(options ?? {}), volume: 0 });
           },

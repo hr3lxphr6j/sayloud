@@ -98,13 +98,18 @@ including provider forms, persistence, voice selection and narrow layouts.
 `pnpm test:e2e:production` runs only that project.
 
 The `chromium` project uses `.output-e2e/chrome-mv3`, which
-differs from the shipped one in two ways: it exposes a `sayloudActivate()` hook
-on the service worker's scope, and it grants host access to `127.0.0.1` so test
-pages can be served over http. Playwright cannot click an extension's toolbar
-icon, so the hook stands in for that click and takes the same injection path.
+differs from the shipped one in three ways: it exposes a `sayloudActivate()`
+hook on the service worker's scope, it grants host access to `127.0.0.1` so test
+pages can be served over http, and it offers only the test TTS engine below as
+a browser voice. Playwright cannot click an extension's toolbar icon, so the
+hook stands in for that click and takes the same injection path.
 
-The end-to-end tests need speech voices installed. macOS ships with them; on
-Linux install `speech-dispatcher`. They run headless.
+The browser voice the suite drives is `tests/e2e/mock-tts/`, a test-only
+`chrome.ttsEngine` loaded beside the extension. It speaks at a fixed pace and
+makes no sound, so no system voices are needed on any OS: Chromium's Linux TTS
+bridge (speech-dispatcher) never reports word boundaries, and macOS voices made
+the timing machine-dependent. The engine scales its pace with the requested
+rate; the specs otherwise only need `start`/`word`/`end`. They run headless.
 
 `tests/e2e/screenshots.spec.ts` is skipped unless `SAYLOUD_CAPTURE=1`: it is the
 `pnpm capture:screenshots` command rather than a test, and it writes the images

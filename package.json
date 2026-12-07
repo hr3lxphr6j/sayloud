@@ -18,6 +18,7 @@
     "check:headtts": "node scripts/generate/gen-headtts-rules.mjs --check",
     "check:vocab": "node scripts/generate/gen-kokoro-vocab.mjs --check",
     "check:manifest": "node scripts/check/check-manifest.mjs",
+    "check:bundle": "node scripts/check/check-bundle.mjs",
     "check:ja-mutations": "python3 scripts/check/mutation-check-ja.py",
     "build:e2e": "SAYLOUD_E2E=1 wxt build --mode e2e",
     "test": "vitest run",

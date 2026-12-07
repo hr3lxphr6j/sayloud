@@ -3,6 +3,73 @@ import preact from '@preact/preset-vite';
 import { defineConfig } from 'wxt';
 
 /**
+ * Strip dead CDN fallback URLs from third-party browser bundles.
+ *
+ * Chrome Web Store rejects MV3 packages under Blue Argon (remotely hosted code)
+ * whenever the compiled bundle references a code CDN, even if the URL is
+ * overwritten before first use or blocked by CSP:
+ *
+ *   - `@huggingface/transformers` assigns a jsDelivr `wasmPaths` default at
+ *     module load, before `kokoro.worker.ts` points `wasmPaths` at the local
+ *     ONNX Runtime files bundled in `assets/`.
+ *   - `@embedpdf/engines`'s inline Blob worker embeds `buildCdnUrls()` pointing
+ *     at seven jsDelivr font packages, even though `lib/pdf/embed/document.ts`
+ *     disables font fallback (`fontFallback: null`).
+ *
+ * Every target rule fails the build if the upstream snippet changes and stops
+ * matching, so a dependency bump cannot silently reintroduce a CDN URL.
+ * `scripts/check/check-bundle.mjs` enforces the built output as a second guard.
+ */
+interface CdnStripRule {
+  readonly label: string;
+  readonly matchId: RegExp;
+  readonly pattern: RegExp;
+  readonly replacement: string;
+}
+
+const CDN_STRIP_RULES: readonly CdnStripRule[] = [
+  {
+    label: '@huggingface/transformers default CDN wasmPaths',
+    matchId: /\/@huggingface\/transformers\/dist\/transformers\.web\.js$/,
+    pattern:
+      /ONNX_ENV\.wasm\.wasmPaths\s*=\s*`https:\/\/cdn\.jsdelivr\.net\/npm\/@huggingface\/transformers@\$\{[^}]+\}\/dist\/`;/,
+    replacement: '/* stripped for MV3: local wasmPaths is set in kokoro.worker.ts */',
+  },
+  {
+    label: '@embedpdf/engines inline worker CDN font URLs',
+    matchId: /\/@embedpdf\/engines\/dist\/lib\/pdfium\/web\/worker-engine\.js$/,
+    pattern:
+      /function buildCdnUrls\(version = "latest"\) \{\\n {2}return \{\\n(?: {4}[a-z]+: `https:\/\/cdn\.jsdelivr\.net\/npm\/@embedpdf\/fonts-[a-z]+@\$\{version\}\/fonts`,?\\n)+ {2}\};\\n\}/,
+    replacement:
+      'function buildCdnUrls() { return { jp: "", kr: "", sc: "", tc: "", arabic: "", hebrew: "", latin: "" }; }',
+  },
+];
+
+function stripRemoteCdnDefaults() {
+  return {
+    name: 'sayloud-strip-remote-cdn-defaults',
+    transform(code: string, id: string) {
+      const normalized = (id.split('?', 1)[0] ?? '').replaceAll('\\', '/');
+      const rule = CDN_STRIP_RULES.find((entry) => entry.matchId.test(normalized));
+      if (!rule) return;
+
+      const next = code.replace(rule.pattern, rule.replacement);
+      if (next === code) {
+        throw new Error(
+          `stripRemoteCdnDefaults: expected pattern not found in ${normalized} (${rule.label}); update the rule for the new dependency version`
+        );
+      }
+      if (next.includes('cdn.jsdelivr.net')) {
+        throw new Error(
+          `stripRemoteCdnDefaults: cdn.jsdelivr.net still present in ${normalized} after stripping ${rule.label}`
+        );
+      }
+      return { code: next, map: null };
+    },
+  };
+}
+
+/**
  * Host access granted to the e2e build only.
  *
  * Returns a fresh array every time on purpose. WXT keeps the array by reference
@@ -26,7 +93,13 @@ function e2eHostPermissions(): string[] {
 
 export default defineConfig({
   vite: () => ({
-    plugins: [preact()],
+    plugins: [preact(), stripRemoteCdnDefaults()],
+    // Vite builds `new Worker(new URL(..., import.meta.url))` (including
+    // `kokoro.worker.ts`) in a separate child pipeline that does not inherit
+    // top-level `plugins`, so the strip plugin has to be registered here too.
+    worker: {
+      plugins: () => [stripRemoteCdnDefaults()],
+    },
     resolve: {
       alias: {
         /**

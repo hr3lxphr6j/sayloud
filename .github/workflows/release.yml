@@ -45,6 +45,7 @@ jobs:
       # CI runs this against the build it tests, but a tag can point at a commit
       # that never went through CI, and the zip is what reaches users.
       - run: pnpm check:manifest
+      - run: pnpm check:bundle
       - name: Check that the built manifest carries the version
         run: |
           version=$(node -p 'require("./package.json").version')

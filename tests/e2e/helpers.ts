@@ -58,7 +58,9 @@ export function bubble(page: import('@playwright/test').Page) {
  * Kill the extension's service worker, the way Chrome's idle timeout would.
  *
  * MV3 terminates an idle worker without warning, and the only way to reproduce
- * that from a test is to close the worker's target over CDP.
+ * that from a test is to close the worker's target over CDP. Both SayLoud
+ * (`background.js`) and the e2e TTS engine (`engine.js`) run a service worker,
+ * so filter by URL instead of taking whichever target Chrome lists first.
  */
 export async function terminateServiceWorker(
   context: import('@playwright/test').BrowserContext,
@@ -66,8 +68,10 @@ export async function terminateServiceWorker(
 ): Promise<void> {
   const client = await context.newCDPSession(page);
   const { targetInfos } = await client.send('Target.getTargets');
-  const worker = targetInfos.find((target) => target.type === 'service_worker');
-  if (!worker) throw new Error('no service worker target to terminate');
+  const worker = targetInfos.find(
+    (target) => target.type === 'service_worker' && target.url.endsWith('/background.js')
+  );
+  if (!worker) throw new Error('no SayLoud service worker target to terminate');
   await client.send('Target.closeTarget', { targetId: worker.targetId });
   await client.detach();
 }

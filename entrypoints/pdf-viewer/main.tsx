@@ -26,6 +26,7 @@ import { ReaderController } from '~/entrypoints/reader.content/ReaderController'
 import { ReaderPanel } from '~/entrypoints/reader.content/ReaderPanel';
 import type { Block } from '~/lib/extractor';
 import { browserLanguages, createTranslator, type Lang, resolveLang } from '~/lib/i18n';
+import { OPEN_SETTINGS, openSettingsFor } from '~/lib/open-settings';
 import { isInterceptHash, parseInterceptedUrl } from '~/lib/pdf/dnr';
 import type { EmbedBlock } from '~/lib/pdf/embed/blocks';
 import {
@@ -85,6 +86,21 @@ const pagesEl = element('pdf-pages');
 const host = element('sayloud-host');
 
 const settings = new SettingsStore(browser.storage.local, browser.storage.onChanged);
+
+/**
+ * The tab this viewer is running in.
+ *
+ * Resolved up front so the settings gear can call `sidePanel.open({ tabId })`
+ * synchronously inside its click handler — awaiting `tabs.getCurrent()` on the
+ * click itself would spend the transient user activation Chrome requires.
+ */
+let currentTabId: number | undefined;
+const currentTabReady = browser.tabs
+  .getCurrent()
+  .then((tab) => {
+    currentTabId = tab?.id;
+  })
+  .catch(() => undefined);
 
 /** The search bar with nothing in it; every update spreads rather than edits. */
 const EMPTY_SEARCH: SearchUiState = {
@@ -724,13 +740,17 @@ async function startReader(): Promise<void> {
   if (session.controller || session.starting || !session.doc) return;
   session.starting = true;
 
-  session.initialRate = await settings
-    .load()
-    .then((loaded) => loaded.rate)
-    .catch((error: unknown) => {
-      console.error('[SayLoud] cannot read the saved rate', error);
-      return 1;
-    });
+  const [initialRate] = await Promise.all([
+    settings
+      .load()
+      .then((loaded) => loaded.rate)
+      .catch((error: unknown) => {
+        console.error('[SayLoud] cannot read the saved rate', error);
+        return 1;
+      }),
+    currentTabReady,
+  ]);
+  session.initialRate = initialRate;
 
   if (!session.doc || session.controller) {
     session.starting = false;
@@ -757,15 +777,32 @@ async function startReader(): Promise<void> {
       controller={session.controller}
       settings={settings}
       host={host}
-      onOpenSettings={() => {
-        void browser.runtime.openOptionsPage().catch((error: unknown) => {
-          console.warn('[SayLoud] cannot open the settings page', error);
-        });
-      }}
+      onOpenSettings={openSettings}
       onClose={closeReader}
     />,
     host
   );
+}
+
+/**
+ * Open the side panel for this viewer's tab.
+ *
+ * Unlike the content-script reader, this extension page has `browser.sidePanel`
+ * directly, so it can open the panel in the same synchronous turn as the click
+ * without waking the service worker first. If the tab id was not resolved, fall
+ * back to the same `OPEN_SETTINGS` message the content script uses.
+ */
+function openSettings(): void {
+  if (currentTabId !== undefined) {
+    openSettingsFor(currentTabId, { sidePanel: browser.sidePanel, options: browser.runtime });
+    return;
+  }
+  void browser.runtime.sendMessage({ type: OPEN_SETTINGS }).catch((error: unknown) => {
+    console.warn('[SayLoud] cannot ask for the settings panel', error);
+    void browser.runtime.openOptionsPage().catch((fallbackError: unknown) => {
+      console.warn('[SayLoud] cannot open the settings page', fallbackError);
+    });
+  });
 }
 
 /**

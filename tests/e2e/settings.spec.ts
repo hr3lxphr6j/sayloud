@@ -12,7 +12,10 @@
  * for the panel for *this* tab". The worker's call is recorded by wrapping the
  * API before the click.
  */
+import path from 'node:path';
 import { control, expect, test } from './fixtures';
+
+const HELLO_PDF = path.resolve(process.cwd(), 'tests/fixtures/pdf/hello.pdf');
 
 /** The bits of `chrome` these specs touch, from inside the worker. */
 interface ChromeLike {
@@ -81,4 +84,90 @@ test('clicking the gear asks the worker to open the panel for this tab', async (
   // panel per window would replace another tab's settings.
   expect(calls).toHaveLength(1);
   expect(calls?.[0]).toEqual({ tabId: expect.any(Number) });
+});
+
+test('clicking the gear in the pdf viewer opens the side panel for this tab', async ({
+  page,
+  context,
+  extensionId,
+}) => {
+  await page.goto(`chrome-extension://${extensionId}/pdf-viewer.html`);
+  await page.locator('input[type=file]').setInputFiles(HELLO_PDF);
+  await expect(page.locator('.pdf-text-layer')).toContainText('Hello', { timeout: 15_000 });
+  await expect(control(page, 'Settings')).toBeVisible();
+
+  // Spy on the real `sidePanel.open` (delegating to Chrome so a missing user
+  // gesture or disallowed extension-tab call would actually reject) and on the
+  // options-page fallback so any silent fallback fails the test.
+  const expectedTabId = await page.evaluate(async () => {
+    const chrome = (
+      globalThis as unknown as {
+        chrome: ChromeLike & { tabs: { getCurrent(): Promise<{ id?: number }> } };
+      }
+    ).chrome;
+    const currentTab = await chrome.tabs.getCurrent();
+    const record = {
+      sidePanelCalls: [] as Array<{ options: unknown; ok: boolean; error?: string }>,
+      optionsCalls: 0,
+    };
+    (globalThis as unknown as { __pdfSettingsRecord?: typeof record }).__pdfSettingsRecord = record;
+
+    const origOpen = chrome.sidePanel.open.bind(chrome.sidePanel);
+    chrome.sidePanel.open = async (options) => {
+      try {
+        await origOpen(options);
+        record.sidePanelCalls.push({ options, ok: true });
+      } catch (error) {
+        record.sidePanelCalls.push({ options, ok: false, error: String(error) });
+        throw error;
+      }
+    };
+
+    const origOptions = chrome.runtime.openOptionsPage.bind(chrome.runtime);
+    chrome.runtime.openOptionsPage = async () => {
+      record.optionsCalls += 1;
+      await origOptions();
+    };
+
+    return currentTab?.id;
+  });
+
+  expect(expectedTabId).toEqual(expect.any(Number));
+  const pagesBefore = context.pages().length;
+
+  await control(page, 'Settings').click();
+
+  await expect
+    .poll(
+      () =>
+        page.evaluate(
+          () =>
+            (
+              globalThis as unknown as {
+                __pdfSettingsRecord?: {
+                  sidePanelCalls: Array<{ options: unknown; ok: boolean; error?: string }>;
+                  optionsCalls: number;
+                };
+              }
+            ).__pdfSettingsRecord?.sidePanelCalls.length ?? 0
+        ),
+      { timeout: 10_000 }
+    )
+    .toBe(1);
+
+  const record = await page.evaluate(
+    () =>
+      (
+        globalThis as unknown as {
+          __pdfSettingsRecord?: {
+            sidePanelCalls: Array<{ options: unknown; ok: boolean; error?: string }>;
+            optionsCalls: number;
+          };
+        }
+      ).__pdfSettingsRecord
+  );
+
+  expect(record?.sidePanelCalls).toEqual([{ options: { tabId: expectedTabId }, ok: true }]);
+  expect(record?.optionsCalls).toBe(0);
+  expect(context.pages()).toHaveLength(pagesBefore);
 });

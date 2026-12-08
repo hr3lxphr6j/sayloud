@@ -9,7 +9,7 @@
 import type { PdfTextRectObject } from '@embedpdf/models';
 import { describe, expect, it } from 'vitest';
 import { buildEmbedBlocks, type EmbedBlock, type EmbedRect } from '~/lib/pdf/embed/blocks';
-import { EmbedHighlightLayer } from '~/lib/pdf/embed/highlight';
+import { EmbedHighlightLayer, rectsForRange } from '~/lib/pdf/embed/highlight';
 
 function textRect(content: string, x: number, y: number, height = 12): PdfTextRectObject {
   return {
@@ -33,6 +33,10 @@ function setup(rects: PdfTextRectObject[]): {
 
 function rectsIn(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>('.pdf-highlight-rect'));
+}
+
+function wordRectsIn(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>('.pdf-word-highlight-rect'));
 }
 
 /** The rects of every run in `blocks`, which is what a sentence covers. */
@@ -109,5 +113,53 @@ describe('EmbedHighlightLayer', () => {
     layer.setRects(runRects(blocks), 0);
 
     expect(container.lastElementChild?.className).toBe('pdf-highlight-rect');
+  });
+
+  it('draws and replaces word rectangles independently of sentence rectangles', () => {
+    const { layer, container, blocks } = setup([textRect('Hello world', 10, 20)]);
+    const block = blocks[0] as EmbedBlock;
+
+    layer.setRects(rectsForRange(block.run, 0, 11), 0);
+    layer.setWordRects(rectsForRange(block.run, 0, 5));
+
+    expect(rectsIn(container)).toHaveLength(1);
+    const firstWord = wordRectsIn(container);
+    expect(firstWord).toHaveLength(1);
+    expect(firstWord[0]?.style.left).toBe('10px');
+    expect(firstWord[0]?.style.width).toBe(`${(11 * 6 * 5) / 11}px`);
+
+    layer.setWordRects(rectsForRange(block.run, 6, 11));
+    const secondWord = wordRectsIn(container);
+    expect(secondWord).toHaveLength(1);
+    expect(secondWord[0]?.style.left).toBe(`${10 + (11 * 6 * 6) / 11}px`);
+    expect(rectsIn(container)).toHaveLength(1);
+
+    layer.clearWord();
+    expect(wordRectsIn(container)).toHaveLength(0);
+    expect(rectsIn(container)).toHaveLength(1);
+  });
+
+  it('clears both sentence and word rectangles on clear()', () => {
+    const { layer, container, blocks } = setup([textRect('Hello world', 0, 0)]);
+    const block = blocks[0] as EmbedBlock;
+
+    layer.setRects(rectsForRange(block.run, 0, 11), 0);
+    layer.setWordRects(rectsForRange(block.run, 0, 5));
+    layer.clear();
+
+    expect(rectsIn(container)).toHaveLength(0);
+    expect(wordRectsIn(container)).toHaveLength(0);
+  });
+
+  it('clips multi-run ranges accurately in rectsForRange', () => {
+    const { blocks } = setup([textRect('first line', 0, 0), textRect('second line', 0, 16)]);
+    const block = blocks[0] as EmbedBlock;
+    // block.text = "first line\nsecond line" (indices 0..10, separator 10, 11..22)
+    const clipped = rectsForRange(block.run, 6, 17);
+    expect(clipped).toEqual([
+      { x: 36, y: 0, width: 24, height: 12 },
+      { x: 0, y: 16, width: 36, height: 12 },
+    ]);
+    expect(rectsForRange(block.run, 5, 5)).toEqual([]);
   });
 });

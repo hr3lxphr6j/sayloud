@@ -648,17 +648,25 @@
         z-index: 2;
       }
 
-      /* The sentence is painted by `EmbedHighlightLayer`, not by
-         `::highlight()`: PDFium's rectangles are the glyph boxes, while the
-         invisible text layer's metrics are approximate. `CSS.highlights` still
-         carries the range (the word highlight and the e2e assertions read it),
-         so its own paint is switched off here. */
-      ::highlight(sayloud-sentence) {
+      /* Both sentence and word highlights are painted by `EmbedHighlightLayer`,
+         not by `::highlight()`: PDFium's rectangles are the glyph boxes, while
+         the invisible text layer's metrics are approximate — and `sayloud-word`
+         uses an opaque `#ffb300` fill that would cover the rasterized PDF text
+         underneath. `CSS.highlights` still carries both ranges for e2e
+         assertions, so their own paint is switched off here. */
+      ::highlight(sayloud-sentence),
+      ::highlight(sayloud-word) {
         background-color: transparent !important;
       }
       .pdf-highlight-rect {
         position: absolute;
         background: rgba(255, 214, 0, 0.34);
+        border-radius: 2px;
+        pointer-events: none;
+      }
+      .pdf-word-highlight-rect {
+        position: absolute;
+        background: rgba(255, 153, 0, 0.38);
         border-radius: 2px;
         pointer-events: none;
       }

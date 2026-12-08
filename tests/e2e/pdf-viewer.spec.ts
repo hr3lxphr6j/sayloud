@@ -9,9 +9,34 @@
  */
 import path from 'node:path';
 import { BASE_URL, control, expect, test } from './fixtures';
-import { sentenceHighlight } from './helpers';
+import { sentenceHighlight, wordHighlight } from './helpers';
 
 const HELLO = path.resolve(process.cwd(), 'tests/fixtures/pdf/hello.pdf');
+
+function buildTextPdf(text: string): Buffer {
+  const escaped = text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+  const stream = `BT\n/F1 18 Tf\n40 700 Td\n(${escaped}) Tj\nET\n`;
+  const objects = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n',
+    `4 0 obj\n<< /Length ${Buffer.byteLength(stream, 'ascii')} >>\nstream\n${stream}endstream\nendobj\n`,
+    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(pdf, 'ascii'));
+    pdf += obj;
+  }
+  const xrefStart = Buffer.byteLength(pdf, 'ascii');
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i++) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
+  return Buffer.from(pdf, 'ascii');
+}
 
 test.describe('the pdf viewer', () => {
   test('turns a chosen PDF into a document the bar can read', async ({ page, extensionId }) => {
@@ -142,6 +167,66 @@ test.describe('the pdf viewer', () => {
     await expect.poll(() => zoom.innerText(), { timeout: 10_000 }).not.toBe(before);
     await expect(page.locator('.pdf-text-layer')).toContainText('Hello');
     expect(await page.locator('.pdf-highlight-rect').count()).toBeGreaterThan(0);
+  });
+
+  test('paints semi-transparent word highlight rectangles without opaque CSS overlay', async ({
+    page,
+    serviceWorker,
+    extensionId,
+  }) => {
+    await page.request.post(`${BASE_URL}/tts/control`, { data: { reset: true } });
+    await serviceWorker.evaluate(async (baseUrl) => {
+      const chrome = (
+        globalThis as unknown as {
+          chrome: { storage: { local: { set(items: object): Promise<void> } } };
+        }
+      ).chrome;
+      const config = {
+        provider: 'openai-compat',
+        baseUrl,
+        model: 'kokoro',
+        captionedSpeech: true,
+      };
+      await chrome.storage.local.set({
+        'sayloud:provider-config': config,
+        'sayloud:provider-configs': { 'openai-compat': config },
+        'sayloud:selected-voices': { 'openai-compat': 'af_stub' },
+      });
+    }, `${BASE_URL}/tts/v1`);
+    await serviceWorker.evaluate(() => new Promise((resolve) => setTimeout(resolve, 200)));
+
+    await page.goto(`chrome-extension://${extensionId}/pdf-viewer.html`);
+    await page.locator('input[type=file]').setInputFiles({
+      name: 'words.pdf',
+      mimeType: 'application/pdf',
+      buffer: buildTextPdf(
+        'This sample sentence has enough words to keep playing while checking highlights.'
+      ),
+    });
+    await expect(page.locator('.pdf-text-layer')).toContainText('This sample sentence', {
+      timeout: 15_000,
+    });
+
+    await expect(page.locator('.side-player')).toBeVisible();
+
+    await expect.poll(() => wordHighlight(page), { timeout: 10_000 }).not.toBe('');
+    await expect
+      .poll(() => page.locator('.pdf-word-highlight-rect').count(), { timeout: 10_000 })
+      .toBeGreaterThan(0);
+
+    const styles = await page.evaluate(() => {
+      const wordRect = document.querySelector('.pdf-word-highlight-rect');
+      const textRun = document.querySelector('.pdf-text-run');
+      return {
+        wordRectBg: wordRect ? getComputedStyle(wordRect).backgroundColor : null,
+        pseudoWordBg: textRun
+          ? getComputedStyle(textRun, '::highlight(sayloud-word)').backgroundColor
+          : null,
+      };
+    });
+
+    expect(styles.wordRectBg).toMatch(/^rgba\(/);
+    expect(styles.pseudoWordBg).toBe('rgba(0, 0, 0, 0)');
   });
 
   /**

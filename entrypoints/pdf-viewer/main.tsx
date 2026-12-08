@@ -27,7 +27,7 @@ import { ReaderPanel } from '~/entrypoints/reader.content/ReaderPanel';
 import type { Block } from '~/lib/extractor';
 import { browserLanguages, createTranslator, type Lang, resolveLang } from '~/lib/i18n';
 import { isInterceptHash, parseInterceptedUrl } from '~/lib/pdf/dnr';
-import type { EmbedBlock, EmbedRect, EmbedRun } from '~/lib/pdf/embed/blocks';
+import type { EmbedBlock } from '~/lib/pdf/embed/blocks';
 import {
   closePdfDocument,
   createPdfEngine,
@@ -40,7 +40,7 @@ import {
   openPdfDocument,
   retryPdfDocument,
 } from '~/lib/pdf/embed/document';
-import { EmbedHighlightLayer } from '~/lib/pdf/embed/highlight';
+import { EmbedHighlightLayer, rectsForRange } from '~/lib/pdf/embed/highlight';
 import {
   buildReadingDoc,
   type ReadingDoc,
@@ -805,22 +805,20 @@ function resend(): void {
 }
 
 /**
- * Paint the sentence being read onto its page.
+ * Paint the sentence and current word being read onto its page.
  *
- * The reader controller still registers its own `CSS.highlights` range — that
- * is what the word highlight and the e2e assertions read — but the sentence's
- * visible paint is these rectangles: they are PDFium's own text boxes, so they
- * stay on the glyphs even when the invisible text layer's font metrics do not.
- * The page's CSS makes the sentence highlight transparent for that reason (see
- * `index.html`).
- *
- * When a sentence spans only part of a text run (e.g., starts or ends mid-line),
- * we clip the rectangle horizontally based on the character position ratio.
+ * The reader controller still registers its own `CSS.highlights` ranges — that
+ * is what the e2e assertions read — but the visible paint is these rectangles:
+ * they are PDFium's own text boxes, so they stay on the glyphs even when the
+ * invisible text layer's font metrics do not, and use semi-transparent fills so
+ * the rasterized PDF text underneath stays readable. The page's CSS switches
+ * off both `::highlight()` pseudo-elements for that reason (see `index.html`).
  */
 function syncHighlight(): void {
   for (const layer of session.highlightLayers.values()) layer.clear();
 
-  const status = session.controller?.getState().status;
+  const controllerState = session.controller?.getState();
+  const status = controllerState?.status;
   const index = status?.index;
   if (index === undefined) return;
   if (status?.phase === 'idle' || status?.phase === 'ended') return;
@@ -833,45 +831,21 @@ function syncHighlight(): void {
   const layer = session.highlightLayers.get(embed.pageIndex);
   if (!layer) return;
 
-  const rects = embed.run
-    .filter((run) => run.end > sentence.start && run.start < sentence.end)
-    .map((run) => clipRectForSentence(run, sentence));
-  layer.setRects(rects, index);
-}
+  layer.setRects(rectsForRange(embed.run, sentence.start, sentence.end), index);
 
-/**
- * Clip a run's rectangle to match only the portion that belongs to the sentence.
- *
- * When a sentence spans part of a text run, we estimate the character-to-pixel
- * mapping by proportional width: if the sentence uses 50% of the run's characters,
- * we assume it occupies ~50% of the run's width.
- */
-function clipRectForSentence(run: EmbedRun, sentence: ReadingSentence): EmbedRect {
-  const runLength = run.end - run.start;
-  if (runLength === 0) return run.rect;
-
-  // Character range of the sentence within this run
-  const sentenceStart = Math.max(0, sentence.start - run.start);
-  const sentenceEnd = Math.min(runLength, sentence.end - run.start);
-
-  // If the sentence covers the entire run, return it as-is
-  if (sentenceStart <= 0 && sentenceEnd >= runLength) {
-    return run.rect;
+  const word = controllerState?.word;
+  if (
+    status?.phase === 'playing' &&
+    word &&
+    word.index === index &&
+    word.charStart >= 0 &&
+    word.charStart < word.charEnd &&
+    word.charEnd <= sentence.text.length
+  ) {
+    layer.setWordRects(
+      rectsForRange(embed.run, sentence.start + word.charStart, sentence.start + word.charEnd)
+    );
   }
-
-  // Estimate the pixel range based on character position ratio
-  // Assumes monospaced or proportional font with roughly uniform character width
-  const startRatio = sentenceStart / runLength;
-  const endRatio = sentenceEnd / runLength;
-
-  const clippedRect: EmbedRect = {
-    x: run.rect.x + run.rect.width * startRatio,
-    y: run.rect.y,
-    width: run.rect.width * (endRatio - startRatio),
-    height: run.rect.height,
-  };
-
-  return clippedRect;
 }
 
 /** Zoom through the embedding tree's own plugin. */

@@ -35,8 +35,10 @@ test.describe('pages SayLoud cannot read', () => {
 
     // Block selectors only find the title and the date on this page, so the
     // body is only ever read if the text fallback picked it up.
+    // Densely: the mock voice speaks at 90 ms per word, so one default poll
+    // interval (100 ms, then 250, 500, 1 s) can step over a short sentence.
     await expect
-      .poll(() => sentenceHighlight(page), { timeout: 20_000 })
+      .poll(() => sentenceHighlight(page), { timeout: 20_000, intervals: [100] })
       .toContain('First body sentence here.');
   });
 });

@@ -50,8 +50,17 @@ export type FetchLike = (url: string) => Promise<Response>;
 /** Where the compressed dictionaries live, under the extension root. */
 export const DICTIONARY_DIRECTORY = '/dictionaries';
 
-/** The Cache Storage bucket the compressed dictionaries are kept in. */
-export const DICTIONARIES_CACHE = 'phonemize-dictionaries';
+/**
+ * The Cache Storage bucket the compressed dictionaries are kept in.
+ *
+ * The dictionary's name is not enough as a key: `/dictionaries/{name}.bin.zst`
+ * is the same URL across updates, while the bytes behind it are not. lindera 7
+ * moved its on-disk format to version 3 and refuses a version-2 dictionary at
+ * load time, so an update that kept the old bucket would read a stale frame
+ * from Cache Storage, fail, and read the same frame again on every retry.
+ * Naming the bucket after the format is what makes an update re-seed it.
+ */
+export const DICTIONARIES_CACHE = 'phonemize-dictionaries-v3';
 
 /** The zstd frame magic number (RFC 8878 section 3.1.1). */
 const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd] as const;

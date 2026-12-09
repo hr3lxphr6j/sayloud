@@ -33,8 +33,9 @@ cd "$(dirname "$0")/../.."
 # Pinned: the dictionary and the crate that reads it have to be the same
 # generation. lindera's format version is checked by `Metadata::validate` at load
 # time, but only against itself — a mismatch here shows up as a dictionary that
-# will not load at all.
-LINDERA_VERSION="6.2.0"
+# will not load at all. 7.0 moved the format to version 3, so a 6.2 dictionary
+# cannot be read by the crate and the asset has to be rebuilt from this release.
+LINDERA_VERSION="7.3.0"
 ASSET_NAME="lindera-unidic-ja"
 RELEASE_URL="https://github.com/lindera/lindera/releases/download/v${LINDERA_VERSION}/lindera-unidic-${LINDERA_VERSION}.zip"
 

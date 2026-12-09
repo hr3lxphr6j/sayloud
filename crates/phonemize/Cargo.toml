@@ -3,7 +3,7 @@ name = "phonemize"
 version = "0.1.0"
 edition = "2021"
 # The actual minimum, not the edition's. The longest pole is `rustfst`'s
-# `ordered-float` dependency (1.90); `lindera` 6.2 asks for 1.88, and the crate
+# `ordered-float` dependency (1.90); `lindera` 7.3 asks for 1.89, and the crate
 # itself uses `std::sync::LazyLock` (1.80) and `Option::is_some_and` (1.70).
 # Declaring 1.82, as the review first suggested, would be a promise the
 # dependency graph cannot keep.
@@ -74,8 +74,8 @@ piper-plus-g2p = { git = "https://github.com/ayutaz/piper-plus", rev = "82ee4e7a
   "bundled-dicts",
 ] }
 
-lindera = { version = "6.2", default-features = false }
-lindera-dictionary = { version = "6.2", default-features = false }
+lindera = { version = "7.3", default-features = false }
+lindera-dictionary = { version = "7.3", default-features = false }
 # The dictionary ships as one asset, so the nine files lindera wants are wrapped
 # in a tar archive. A transport wrapper, not a format: the bytes inside are
 # lindera's own.

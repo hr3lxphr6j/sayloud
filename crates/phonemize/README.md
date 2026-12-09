@@ -26,7 +26,7 @@ Supporting modules at the top level:
 | Language | Steps | Dictionaries |
 |---|---|---|
 | **Chinese** (`zh-CN`) | traditional→simplified → WeText numerals → punctuation map → full-width fold → jieba → pinyin → tone sandhi & erhua → IPA | `jieba-zh-dict.bin.zst` (1.63 MB), `wetext-zh-tn-{tagger,verbalizer}.bin.zst` (160 KB), `wetext-zh-tn-traditional-to-simple.bin.zst` (25 KB) |
-| **Japanese** (`ja-JP`) | punctuation map → full-width fold → WeText numerals → lindera → katakana → IPA table | `lindera-unidic-ja.bin.zst` (34.16 MB), `wetext-ja-tn-{tagger,verbalizer}.bin.zst` (63 KB), `wetext-tn-full-to-half.bin.zst` (956 B) |
+| **Japanese** (`ja-JP`) | punctuation map → full-width fold → WeText numerals → lindera → katakana → IPA table | `lindera-unidic-ja.bin.zst` (34.21 MB), `wetext-ja-tn-{tagger,verbalizer}.bin.zst` (63 KB), `wetext-tn-full-to-half.bin.zst` (956 B) |
 | **English** (`en-US`) | contractions → punctuation map → full-width fold → WeText numerals → CMU Dict → NRL 7948 rules → ARPAbet→IPA | `wetext-en-tn-{tagger,verbalizer}.bin.zst` (707 KB), `wetext-tn-full-to-half.bin.zst` (956 B) — dictionary and rules compiled in (3.75 MB + 17 KB) |
 
 All three languages reach the Kokoro model through `generate_from_ids()` with IPA tokens. en-GB voices have no variant of their own, and the English path has not had a listening test.

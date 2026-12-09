@@ -53,23 +53,25 @@ ruzstd = "0.9"
 # sentence need. The data is compiled into the wasm, so this language fetches no
 # dictionary.
 #
-# **A git dependency, and that is the point rather than a shortcut.** The
-# published 0.4.0 does not ship the dictionary at all: its `EnglishPhonemizer::new()`
-# looks for `cmudict_data.json` on the filesystem (`CMUDICT_PATH`, `./`,
-# `/usr/share/piper/...`), and `wasm32-unknown-unknown` has no filesystem — the
-# crate's own `data/` directory and the `bundled-dicts` feature that reads it
-# with `include_str!` landed after 0.4.0 and are unreleased. The alternatives
-# (espeak-ng-sys is not on crates.io, the C sources do not build for
-# `wasm32-unknown-unknown`, and the pure-Rust port is GPL-3.0).
+# **Pinned to exactly 0.5.0, not to latest.** The 3.75 MB CMU dictionary is
+# embedded in the module (`bundled-dicts`), so the wasm's contents follow this
+# version. 0.5.4 is not a drop-in: its English frontend re-ports g2p_en's
+# normalization and adds fallbacks of its own for a word the dictionary does
+# not have — CamelCase splitting, letter names, `$5` → "five dollars" — and
+# spells the letters with no spaces between them. That bypasses `headtts`, this
+# module's deliberate answer for an unknown word (`GitHub` is ɡɪθəb, not six
+# letters), and reads numerals the pipeline's TN step owns.
 #
-# Pinned to a revision rather than a branch: the 3.75 MB dictionary is embedded
-# in the module, so an unpinned revision would make the wasm's contents a
-# function of when it was built.
+# The published 0.5.0's English module is byte-identical to the git revision
+# this used to pin (82ee4e7, a commit before the release), so the pin is now a
+# crates.io version instead of a commit: same code, no git fetch. The
+# alternatives are unchanged — espeak-ng-sys is not on crates.io, the C sources
+# do not build for `wasm32-unknown-unknown`, and the pure-Rust port is GPL-3.0.
 #
 # `default-features = false` is required, not tidy: the default set is the seven
 # other frontends, and `japanese` in particular would put a second Japanese
 # pipeline (jpreprocess) into the module.
-piper-plus-g2p = { git = "https://github.com/ayutaz/piper-plus", rev = "82ee4e7a9b7aded42e0d0d5fd8298b42bfa51a16", default-features = false, features = [
+piper-plus-g2p = { version = "=0.5.0", default-features = false, features = [
   "english",
   "bundled-dicts",
 ] }
